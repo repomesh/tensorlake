@@ -9,7 +9,6 @@ import {
   SandboxNotFoundError,
 } from "./errors.js";
 import { workerBinding } from "./native-worker-client.js";
-import type { NativeCloudClient } from "./native-cloud.js";
 import { cancelNativeCall, type NativeCall } from "./native-worker-protocol.js";
 
 /**
@@ -143,6 +142,10 @@ export interface NativeSandboxClient {
   listSnapshots(): Promise<TracedJson>;
   listSandboxSnapshots(sandboxId: string): Promise<TracedJson>;
   deleteSnapshot(snapshotId: string): Promise<string>;
+  createNetwork(requestJson: string): Promise<TracedJson>;
+  listNetworks(): Promise<TracedJson>;
+  getNetwork(networkId: string): Promise<TracedJson>;
+  deleteNetwork(networkId: string): Promise<string>;
   createPool(requestJson: string): Promise<TracedJson>;
   getPool(poolId: string): Promise<TracedJson>;
   listPools(): Promise<TracedJson>;
@@ -253,6 +256,9 @@ interface NativeSandboxClientCtor {
     namespace?: string | null,
     userAgent?: string | null,
     requestTimeoutSec?: number | null,
+    oidcToken?: string | null,
+    oidcPolicyId?: string | null,
+    oidcAudience?: string | null,
   ): NativeSandboxClient;
 }
 
@@ -274,6 +280,11 @@ export interface NativeUsageClient {
     toDate: string | null,
   ): Promise<TracedJson>;
   sandboxes(
+    last: string | null,
+    fromDate: string | null,
+    toDate: string | null,
+  ): Promise<TracedJson>;
+  snapshots(
     last: string | null,
     fromDate: string | null,
     toDate: string | null,
@@ -305,7 +316,6 @@ interface NativeSandboxProxyClientCtor {
 
 export interface NativeSandboxBinding {
   NativeTcpTunnel: new () => NativeTcpTunnel;
-  NativeCloudClient?: new (optionsJson: string) => NativeCloudClient;
   NativeSandboxClient: NativeSandboxClientCtor;
   NativeSandboxProxyClient: NativeSandboxProxyClientCtor;
   NativeRepositoryClient?: NativeRepositoryClientCtor;

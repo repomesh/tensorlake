@@ -8,6 +8,7 @@ pub mod image;
 pub mod ls;
 pub mod name;
 pub mod native_ssh;
+pub mod network;
 pub mod port;
 pub mod process;
 pub mod pty;
@@ -18,6 +19,7 @@ pub mod snapshot;
 pub mod snapshot_ls;
 pub mod snapshot_rm;
 pub mod ssh;
+pub mod ssh_cert;
 pub mod suspend;
 pub mod terminate;
 pub mod tunnel;
@@ -29,6 +31,7 @@ use crate::error::{CliError, Result};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Deserialize;
 use tensorlake::sandboxes::{
+    SandboxesClient,
     models::{GPUResources, NetworkConfig},
     resolve_default_sandbox_proxy_url, resolve_sandbox_proxy_target as resolve_core_proxy_target,
     select_sandbox_proxy_url,
@@ -129,16 +132,25 @@ pub fn apply_proxy_access_settings(
     }
 }
 
-/// Build the CLI's egress policy from its mutually exclusive network modes.
+fn lifecycle_client(ctx: &CliContext) -> Result<SandboxesClient> {
+    Ok(SandboxesClient::new(
+        ctx.scoped_cloud_client()?
+            .with_base_url(&resolve_sandbox_lifecycle_url(&ctx.api_url)),
+        &ctx.namespace,
+        is_localhost(&ctx.api_url),
+    ))
+}
+
+/// Build the sandbox firewall. Inbound rules are independent of internet access.
 ///
-/// A non-empty `allow_out` is itself a default-drop allowlist in the
-/// dataplane while preserving resolver-scoped DNS. `allow_internet_access`
-/// must therefore remain true for `--network-allow`; false is reserved for
-/// the absolute `--no-internet` mode, which also blocks DNS.
+/// Listing internet destinations restricts egress to those destinations and
+/// DNS. Peer virtual IPs alone leave the internet default unchanged.
 pub fn build_network_config(
     no_internet: bool,
     network_allow: &[String],
     network_deny: &[String],
+    allow_in: &[String],
+    deny_in: &[String],
 ) -> Result<Option<NetworkConfig>> {
     if no_internet && (!network_allow.is_empty() || !network_deny.is_empty()) {
         return Err(CliError::usage(
@@ -146,7 +158,12 @@ pub fn build_network_config(
         ));
     }
 
-    if !no_internet && network_allow.is_empty() && network_deny.is_empty() {
+    if !no_internet
+        && network_allow.is_empty()
+        && network_deny.is_empty()
+        && allow_in.is_empty()
+        && deny_in.is_empty()
+    {
         return Ok(None);
     }
 
@@ -154,6 +171,8 @@ pub fn build_network_config(
         allow_internet_access: !no_internet,
         allow_out: network_allow.to_vec(),
         deny_out: network_deny.to_vec(),
+        allow_in: allow_in.to_vec(),
+        deny_in: deny_in.to_vec(),
     }))
 }
 
@@ -312,18 +331,41 @@ pub async fn resolve_sandbox_proxy_target(
     identifier: &str,
 ) -> Result<ResolvedSandboxProxyTarget> {
     if is_localhost(&ctx.api_url) {
-        let proxy_url = resolve_default_sandbox_proxy_url(&ctx.api_url);
-        let target = resolve_core_proxy_target(&proxy_url, identifier)?;
-        return Ok(ResolvedSandboxProxyTarget {
-            sandbox_id: identifier.to_string(),
-            proxy_base: target.base_url,
-            host_override: target.host_override,
-            routing_hint: None,
-            ingress_endpoint: None,
-            sandbox_url: None,
-        });
+        return local_proxy_target(ctx, identifier);
     }
+    let info = fetch_sandbox_info(ctx, identifier).await?;
+    proxy_target_from_info(ctx, identifier, &info)
+}
 
+/// The proxy target and the sandbox read API response from one `GET` of the sandbox.
+/// A local API answers the read; the target is the local proxy.
+pub async fn resolve_sandbox_proxy_target_with_info(
+    ctx: &CliContext,
+    identifier: &str,
+) -> Result<(ResolvedSandboxProxyTarget, serde_json::Value)> {
+    let info = fetch_sandbox_info(ctx, identifier).await?;
+    let target = if is_localhost(&ctx.api_url) {
+        local_proxy_target(ctx, identifier)?
+    } else {
+        proxy_target_from_info(ctx, identifier, &info)?
+    };
+    Ok((target, info))
+}
+
+fn local_proxy_target(ctx: &CliContext, identifier: &str) -> Result<ResolvedSandboxProxyTarget> {
+    let proxy_url = resolve_default_sandbox_proxy_url(&ctx.api_url);
+    let target = resolve_core_proxy_target(&proxy_url, identifier)?;
+    Ok(ResolvedSandboxProxyTarget {
+        sandbox_id: identifier.to_string(),
+        proxy_base: target.base_url,
+        host_override: target.host_override,
+        routing_hint: None,
+        ingress_endpoint: None,
+        sandbox_url: None,
+    })
+}
+
+async fn fetch_sandbox_info(ctx: &CliContext, identifier: &str) -> Result<serde_json::Value> {
     let client = ctx.client()?;
     let resp = client
         .get(sandbox_endpoint(ctx, &format!("sandboxes/{identifier}")))
@@ -342,7 +384,14 @@ pub async fn resolve_sandbox_proxy_target(
         )));
     }
 
-    let info: serde_json::Value = resp.json().await.map_err(CliError::Http)?;
+    resp.json().await.map_err(CliError::Http)
+}
+
+fn proxy_target_from_info(
+    ctx: &CliContext,
+    identifier: &str,
+    info: &serde_json::Value,
+) -> Result<ResolvedSandboxProxyTarget> {
     let sandbox_id = info
         .get("sandbox_id")
         .or_else(|| info.get("id"))
@@ -625,13 +674,18 @@ mod network_config_tests {
 
     #[test]
     fn no_network_flags_omit_the_policy() {
-        assert_eq!(build_network_config(false, &[], &[]).unwrap(), None);
+        assert_eq!(
+            build_network_config(false, &[], &[], &[], &[]).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn allow_rules_keep_dns_enabled_for_dataplane_allowlist_mode() {
         let allow = vec!["api.example.com".to_string()];
-        let policy = build_network_config(false, &allow, &[]).unwrap().unwrap();
+        let policy = build_network_config(false, &allow, &[], &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(policy.allow_internet_access);
         assert_eq!(policy.allow_out, allow);
@@ -641,7 +695,9 @@ mod network_config_tests {
     #[test]
     fn deny_rules_use_default_allow_mode() {
         let deny = vec!["ads.example.com".to_string()];
-        let policy = build_network_config(false, &[], &deny).unwrap().unwrap();
+        let policy = build_network_config(false, &[], &deny, &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(policy.allow_internet_access);
         assert!(policy.allow_out.is_empty());
@@ -650,7 +706,9 @@ mod network_config_tests {
 
     #[test]
     fn no_internet_builds_an_absolute_block_policy() {
-        let policy = build_network_config(true, &[], &[]).unwrap().unwrap();
+        let policy = build_network_config(true, &[], &[], &[], &[])
+            .unwrap()
+            .unwrap();
 
         assert!(!policy.allow_internet_access);
         assert!(policy.allow_out.is_empty());
@@ -661,8 +719,8 @@ mod network_config_tests {
     fn no_internet_rejects_allow_and_deny_rules() {
         let rule = vec!["example.com".to_string()];
 
-        assert!(build_network_config(true, &rule, &[]).is_err());
-        assert!(build_network_config(true, &[], &rule).is_err());
+        assert!(build_network_config(true, &rule, &[], &[], &[]).is_err());
+        assert!(build_network_config(true, &[], &rule, &[], &[]).is_err());
     }
 }
 

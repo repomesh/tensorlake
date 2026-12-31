@@ -1,8 +1,8 @@
 //! napi-rs bindings for an organization's sandbox usage and cost.
 
 use napi_derive::napi;
-use tensorlake::ClientBuilder;
 use tensorlake::usage::{UsageClient, UsageWindow};
+use tensorlake::{ClientBuilder, ClientHandle};
 
 use crate::sandbox::{TracedJson, duration_from_seconds, into_napi_error, usage_error, with_retry};
 
@@ -11,12 +11,14 @@ fn usage_window(
     from: Option<&str>,
     to: Option<&str>,
 ) -> napi::Result<UsageWindow> {
-    UsageWindow::resolve(last, from, to).map_err(|error| usage_error(error.to_string()))
+    UsageWindow::resolve(last, from, to)
+        .map(UsageWindow::freeze_lookback)
+        .map_err(|error| usage_error(error.to_string()))
 }
 
 #[napi]
 pub struct NativeUsageClient {
-    client: UsageClient,
+    client: ClientHandle<UsageClient>,
 }
 
 #[napi]
@@ -41,8 +43,13 @@ impl NativeUsageClient {
         }
         let client = builder.build().map_err(into_napi_error)?;
         Ok(Self {
-            client: UsageClient::new(client, organization_id),
+            client: ClientHandle::new(UsageClient::new(client, organization_id)),
         })
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.client.close();
     }
 
     /// Organization usage totals for the current billing period, the last
@@ -55,13 +62,17 @@ impl NativeUsageClient {
         to_date: Option<String>,
     ) -> napi::Result<TracedJson> {
         let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
-        with_retry(self.client.clone(), 5, move |client| async move {
-            let traced = client.summary(window).await?;
-            Ok(TracedJson {
-                json: serde_json::to_string(&*traced)?,
-                trace_id: traced.trace_id,
-            })
-        })
+        with_retry(
+            self.client.get().map_err(into_napi_error)?,
+            5,
+            move |client| async move {
+                let traced = client.summary(window).await?;
+                Ok(TracedJson {
+                    json: serde_json::to_string(&*traced)?,
+                    trace_id: traced.trace_id,
+                })
+            },
+        )
         .await
     }
 
@@ -74,13 +85,40 @@ impl NativeUsageClient {
         to_date: Option<String>,
     ) -> napi::Result<TracedJson> {
         let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
-        with_retry(self.client.clone(), 5, move |client| async move {
-            let traced = client.sandboxes(window).await?;
-            Ok(TracedJson {
-                json: serde_json::to_string(&*traced)?,
-                trace_id: traced.trace_id,
-            })
-        })
+        with_retry(
+            self.client.get().map_err(into_napi_error)?,
+            5,
+            move |client| async move {
+                let traced = client.sandboxes(window).await?;
+                Ok(TracedJson {
+                    json: serde_json::to_string(&*traced)?,
+                    trace_id: traced.trace_id,
+                })
+            },
+        )
+        .await
+    }
+
+    /// Billed storage and attribution per logical snapshot.
+    #[napi]
+    pub async fn snapshots(
+        &self,
+        last: Option<String>,
+        from_date: Option<String>,
+        to_date: Option<String>,
+    ) -> napi::Result<TracedJson> {
+        let window = usage_window(last.as_deref(), from_date.as_deref(), to_date.as_deref())?;
+        with_retry(
+            self.client.get().map_err(into_napi_error)?,
+            5,
+            move |client| async move {
+                let traced = client.snapshots(window).await?;
+                Ok(TracedJson {
+                    json: serde_json::to_string(&*traced)?,
+                    trace_id: traced.trace_id,
+                })
+            },
+        )
         .await
     }
 }

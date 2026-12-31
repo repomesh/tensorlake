@@ -6,6 +6,19 @@ export { Pty } from "./sandbox.js";
 export { Desktop } from "./desktop.js";
 export { TcpTunnel } from "./tunnel.js";
 export { CloudClient } from "./cloud-client.js";
+export {
+  DEFAULT_OIDC_AUDIENCE,
+  OidcAuthError,
+  OidcTokenManager,
+  exchangeOidcToken,
+  getAmbientOidcToken,
+} from "./oidc.js";
+export type {
+  AmbientOidcTokenOptions,
+  ExchangeOidcTokenOptions,
+  OidcTokenManagerOptions,
+  OidcWorkloadToken,
+} from "./oidc.js";
 export { APIClient } from "./api-client.js";
 export { RepositoryClient } from "./repositories.js";
 export { UsageClient } from "./usage.js";
@@ -15,6 +28,8 @@ export type {
   ResourceUsage,
   SandboxUsage,
   SandboxUsageExport,
+  SnapshotUsage,
+  SnapshotUsageExport,
   UsageCharge,
   UsageClientOptions,
   UsageLookback,
@@ -98,33 +113,6 @@ export type {
 } from "./filesystem-models.js";
 export { Image, dockerfileContent, ImageBuildOperationType } from "./image.js";
 export { sandboxUrlFromIngressEndpoint } from "./url.js";
-export {
-  registerApplication,
-  registerFunction,
-  retries,
-  schema,
-  File,
-  HttpBody,
-  Headers,
-  RequestContext,
-  Future,
-  runLocal,
-  runRemote,
-  remoteOptions,
-} from "./applications/index.js";
-export type {
-  ApplicationCapability,
-  ApplicationOptions,
-  FunctionOptions,
-  SimpleApplicationOptions,
-  SimpleFunctionOptions,
-  RegisteredFunction,
-  Schema,
-  Parameter,
-  HeadersInit,
-  RemoteOptions,
-  TailCall,
-} from "./applications/index.js";
 
 export type {
   PtyDataHandler,
@@ -154,9 +142,6 @@ export {
   PoolNotFoundError,
   PoolInUseError,
   RemoteAPIError,
-  RequestNotFinishedError,
-  RequestFailedError,
-  RequestExecutionError,
 } from "./errors.js";
 
 // Models & enums
@@ -164,6 +149,7 @@ export {
   ResizeStatus,
   ResizeErrorReason,
   SandboxStatus,
+  SandboxCapability,
   SandboxPendingReason,
   SnapshotStatus,
   ProcessStatus,
@@ -184,27 +170,7 @@ export type {
 } from "./models.js";
 
 export type {
-  BinaryPayload,
   CloudClientOptions,
-  RequestInput,
-  ApplicationSummary,
-  ApplicationManifest,
-  RequestErrorInfo,
-  RequestMetadata,
-  RequestOutput,
-  NewSecret,
-  Secret,
-  SecretsPagination,
-  SecretsList,
-  UpsertSecretResponse,
-  BuildInfo,
-  BuildLogEntry,
-  StartImageBuildRequest,
-  CreateApplicationBuildImageRequest,
-  CreateApplicationBuildRequest,
-  ApplicationBuildContext,
-  ApplicationBuildImageResult,
-  ApplicationBuildResponse,
   SandboxTemplate,
   FileSystem,
 } from "./cloud-models.js";
@@ -212,6 +178,12 @@ export type {
 export type {
   ContainerResourcesInfo,
   NetworkConfig,
+  CreateNetworkOptions,
+  NetworkInfo,
+  NetworkDetails,
+  NetworkMember,
+  NetworkMembership,
+  NetworkAttachment,
   FileSystemMount,
   AttachFileSystemOptions,
   ClaimSandboxOptions,

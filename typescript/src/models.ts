@@ -127,7 +127,7 @@ export interface GPUResources {
 }
 
 /**
- * Egress network access control policy for a sandbox.
+ * Ingress and egress firewall policy for a sandbox.
  *
  * `denyOut` takes precedence over `allowOut`: a destination matched by both is
  * blocked. Entries may be IPv4 addresses, CIDR ranges, or DNS hostnames;
@@ -138,6 +138,46 @@ export interface NetworkConfig {
   allowInternetAccess: boolean;
   allowOut: string[];
   denyOut: string[];
+  /** Allow these peer source IPv4 addresses or ranges. */
+  allowIn?: string[];
+  /** Block these source IPv4 addresses or ranges. Deny rules win. */
+  denyIn?: string[];
+}
+
+export interface CreateNetworkOptions {
+  /** Leave either field unset for automatic allocation. */
+  id?: string;
+  cidr?: string;
+}
+
+export interface NetworkInfo {
+  id: string;
+  namespace: string;
+  cidr: string;
+  vni: number;
+  members: number;
+  createdAtMs: number;
+}
+
+export interface NetworkMember {
+  sandboxId: string;
+  address: string;
+}
+
+export interface NetworkDetails extends NetworkInfo {
+  membersList: NetworkMember[];
+}
+
+export interface NetworkMembership {
+  network: string;
+  /** Omit to let Tensorlake assign an address. */
+  address?: string;
+}
+
+export interface NetworkAttachment {
+  network: string;
+  address: string;
+  cidr: string;
 }
 
 /**
@@ -195,7 +235,14 @@ export interface ClaimSandboxOptions {
 
 // --- Sandbox lifecycle ---
 
+export enum SandboxCapability {
+  NESTED_VIRT = "nested-virt",
+  /** A capability this SDK version does not know. */
+  UNKNOWN = "unknown",
+}
+
 export interface CreateSandboxOptions {
+  capabilities?: SandboxCapability[];
   /** Allow proxy traffic to wake a suspended sandbox (default true). False requires a named sandbox. */
   autoResume?: boolean;
   /** Optional sandbox image name. GPU sandboxes require a CAS image; when omitted with a GPU request, Tensorlake uses the server's configured GPU default. */
@@ -217,6 +264,10 @@ export interface CreateSandboxOptions {
   allowInternetAccess?: boolean;
   allowOut?: string[];
   denyOut?: string[];
+  allowIn?: string[];
+  denyIn?: string[];
+  /** Join one private network at creation. */
+  networkMembership?: NetworkMembership;
   snapshotId?: string;
   /** Whether exposed user ports are reachable without Tensorlake auth. Defaults to false for fresh creates; snapshot restores inherit it when omitted. */
   allowUnauthenticatedAccess?: boolean;
@@ -295,11 +346,11 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
   /** User ports that should be routable through the sandbox proxy. Port 9501 is reserved. */
   exposedPorts?: number[];
   /**
-   * Egress network policy for the running sandbox, applied to the live VM's
+   * Ingress and egress policy for the running sandbox, applied to the live VM's
    * firewall in one atomic swap. Omit to keep the current policy, set to
    * replace it, or pass `null` to clear it to unrestricted egress.
    */
-  network?: NetworkConfig | null;
+  network?: Partial<NetworkConfig> | null;
 }
 
 /**
@@ -311,6 +362,7 @@ export interface UpdateSandboxOptions extends ResourceResizeWaitOptions {
  * `create({ wait: false })` for a `PendingSandbox` handle.
  */
 export interface CreateSandboxResponse {
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   status: SandboxStatus;
   reason?: string;
@@ -331,6 +383,7 @@ export interface CreateSandboxResponse {
  * create's shape instead, so `state` may already be `running`.
  */
 export interface PendingSandboxRecord {
+  capabilities?: SandboxCapability[];
   sandboxId: string;
   name?: string;
   state: SandboxStatus;
@@ -365,6 +418,7 @@ export interface CopySandboxOptions {
 
 export interface CopiedSandboxResponse {
   sandboxId: string;
+  capabilities?: SandboxCapability[];
   /** Raw server status. Partial copy responses can include statuses such as `"failed"`. */
   status: string;
   reason?: string;
@@ -382,6 +436,7 @@ export interface CopySandboxResponse {
 }
 
 export interface SandboxInfo {
+  capabilities?: SandboxCapability[];
   /** Whether proxy traffic may wake this sandbox; defaults to true on older servers. */
   autoResume: boolean;
   /**
@@ -399,7 +454,11 @@ export interface SandboxInfo {
   resources: ContainerResourcesInfo;
   timeoutSecs?: number;
   entrypoint?: string[];
-  /** Egress network policy currently applied to the sandbox. */
+  /** Platform virtual IP for direct peer connections. */
+  virtualIp?: string;
+  /** Assigned private network and address. */
+  networkMembership?: NetworkAttachment;
+  /** Last accepted ingress and egress rules. */
   networkPolicy?: NetworkConfig;
   poolId?: string;
   outcome?: string;
@@ -456,6 +515,7 @@ export interface CreateSnapshotResponse {
 }
 
 export interface SnapshotInfo {
+  capabilities?: SandboxCapability[];
   snapshotId: string;
   namespace: string;
   sandboxId: string;
@@ -540,6 +600,7 @@ export interface SandboxProcessLogFiltersResponse {
 // --- Pools ---
 
 export interface CreatePoolOptions {
+  capabilities?: SandboxCapability[];
   /** Sandbox image name, such as `tensorlake/ubuntu-minimal` or a registered Sandbox Image. */
   image: string;
   cpus?: number;
@@ -598,6 +659,7 @@ export interface PoolContainerInfo {
 }
 
 export interface SandboxPoolInfo {
+  capabilities?: SandboxCapability[];
   poolId: string;
   namespace: string;
   /** Sandbox image name backing the pool. */
@@ -829,6 +891,12 @@ export interface SandboxClientOptions {
   organizationId?: string;
   projectId?: string;
   namespace?: string;
+  /** External OIDC JWT to exchange for a short-lived Tensorlake workload token (`tl_wt_*`). */
+  oidcToken?: string;
+  /** Optional explicit OIDC trust policy ID (`oidc_pol_...`) for token exchange. */
+  oidcPolicyId?: string;
+  /** Optional OIDC audience override for ambient token requests (default: `https://api.tensorlake.ai`). */
+  oidcAudience?: string;
   maxRetries?: number;
   retryBackoffMs?: number;
   /**

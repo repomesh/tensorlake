@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
 
+from ._handle import _fork_lifecycle_client, _lifecycle_operation
 from ._resize import resize_resources, validate_resize_wait
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ from .models import (
     ClaimSandboxRequest,
     ClearNetworkPolicy,
     CopySandboxResponse,
+    CreateNetworkRequest,
     CreateSandboxPoolResponse,
     CreateSandboxResources,
     CreateSandboxResponse,
@@ -63,10 +65,15 @@ from .models import (
     GpuModel,
     GpuRequest,
     ListArchivedSandboxesResponse,
+    ListNetworksResponse,
     ListSandboxesResponse,
     ListSandboxPoolsResponse,
     ListSnapshotsResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,
@@ -119,6 +126,9 @@ class AsyncSandboxClient:
         max_retries: int = _defaults.MAX_RETRIES,
         retry_backoff_sec: float = _defaults.RETRY_BACKOFF_SEC,
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
         _internal: bool = False,
     ) -> None:
         if not _internal:
@@ -127,28 +137,51 @@ class AsyncSandboxClient:
                 FutureWarning,
                 stacklevel=2,
             )
+        normalized_api_key = (
+            api_key.strip() or None if isinstance(api_key, str) else None
+        )
         self._api_url = api_url
-        self._api_key = api_key
+        self._api_key = normalized_api_key
         self._organization_id = organization_id
         self._project_id = project_id
         self._namespace = namespace
         self._max_retries = max_retries
         self._retry_backoff_sec = retry_backoff_sec
         self._request_timeout = request_timeout
+        self._client_options = dict(
+            api_url=api_url,
+            api_key=normalized_api_key,
+            organization_id=organization_id,
+            project_id=project_id,
+            namespace=namespace,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+            request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
+            _internal=True,
+        )
         if not _RUST_SANDBOX_CLIENT_AVAILABLE:
             raise SandboxError(
                 "Rust Cloud SDK sandbox client is required but unavailable. "
                 "Build/install it with `make build_rust_py_client`."
             )
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "api_url": api_url,
-            "api_key": api_key,
+            "api_key": normalized_api_key,
             "organization_id": organization_id,
             "project_id": project_id,
             "namespace": namespace,
             "user_agent": USER_AGENT,
             "request_timeout_sec": self._request_timeout,
         }
+        if oidc_token is not None:
+            kwargs["oidc_token"] = oidc_token
+        if oidc_policy_id is not None:
+            kwargs["oidc_policy_id"] = oidc_policy_id
+        if oidc_audience is not None:
+            kwargs["oidc_audience"] = oidc_audience
         try:
             try:
                 self._rust_client = RustCloudSandboxClient(**kwargs)
@@ -168,6 +201,9 @@ class AsyncSandboxClient:
         project_id: str | None = None,
         api_url: str = "https://api.tensorlake.ai",
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "AsyncSandboxClient":
         return cls(
             api_url=api_url,
@@ -175,6 +211,9 @@ class AsyncSandboxClient:
             organization_id=organization_id,
             project_id=project_id,
             request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
         )
 
@@ -228,15 +267,7 @@ class AsyncSandboxClient:
         if request_timeout == self._request_timeout:
             return self
         return AsyncSandboxClient(
-            api_url=self._api_url,
-            api_key=self._api_key,
-            organization_id=self._organization_id,
-            project_id=self._project_id,
-            namespace=self._namespace,
-            max_retries=self._max_retries,
-            retry_backoff_sec=self._retry_backoff_sec,
-            request_timeout=request_timeout,
-            _internal=True,
+            **{**self._client_options, "request_timeout": request_timeout}
         )
 
     # --- Sandbox lifecycle ---
@@ -260,11 +291,15 @@ class AsyncSandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: Literal[True] = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> Traced[CreateSandboxResponse]: ...
 
     @overload
@@ -286,11 +321,15 @@ class AsyncSandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         *,
         wait: Literal[False],
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> AsyncPendingSandbox: ...
 
     async def create(
@@ -311,11 +350,15 @@ class AsyncSandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: bool = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Traced[CreateSandboxResponse] | AsyncPendingSandbox":
         """Create a new standalone sandbox.
 
@@ -340,6 +383,9 @@ class AsyncSandboxClient:
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
                 exposed_ports=exposed_ports,
@@ -347,6 +393,7 @@ class AsyncSandboxClient:
                 file_systems=file_systems,
                 gpu=gpu,
                 max_pending_secs=max_pending_secs,
+                capabilities=capabilities,
                 auto_resume=auto_resume,
             )
         request_model = _build_create_request(
@@ -361,6 +408,9 @@ class AsyncSandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -368,6 +418,7 @@ class AsyncSandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
         )
         try:
@@ -401,6 +452,7 @@ class AsyncSandboxClient:
             trace_id, CreateSandboxResponse.model_validate_json(response_json)
         )
 
+    @_lifecycle_operation
     async def _request_pending(
         self,
         image: str | None = None,
@@ -419,6 +471,7 @@ class AsyncSandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         proxy_url: str | None = None,
         request_timeout: float | None = None,
         owns_sandbox: bool = False,
@@ -426,6 +479,9 @@ class AsyncSandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> AsyncPendingSandbox:
         """Send the create with ``wait=False`` and return the pending handle,
         bound to this client so ``ready()`` / ``status()`` work."""
@@ -441,6 +497,9 @@ class AsyncSandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -448,6 +507,7 @@ class AsyncSandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
             wait=False,
         )
@@ -464,7 +524,7 @@ class AsyncSandboxClient:
         pending = AsyncPendingSandbox.model_validate_json(response_json)
         pending.trace_id = trace_id
         return pending._bind(
-            self,
+            _fork_lifecycle_client(self),
             proxy_url=proxy_url,
             request_timeout=request_timeout,
             requested_name=name,
@@ -537,7 +597,6 @@ class AsyncSandboxClient:
             )
             sandbox._sandbox_id = sandbox_id
             sandbox._owns_sandbox = owns_sandbox
-            sandbox._lifecycle_client = self
             sandbox._trace_id = trace_id or observed.trace_id
             sandbox._cached_info = observed.value
             if observed.name is None and requested_name is not None:
@@ -587,6 +646,7 @@ class AsyncSandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def copy(
         self,
         sandbox_id: str,
@@ -619,6 +679,9 @@ class AsyncSandboxClient:
             if _rust_status_code(e) == 404:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
+        finally:
+            if client is not self:
+                await client.close()
 
     async def get(self, sandbox_id: str) -> Traced[SandboxInfo]:
         try:
@@ -731,7 +794,7 @@ class AsyncSandboxClient:
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.
@@ -933,6 +996,7 @@ class AsyncSandboxClient:
         )
         return Traced(traced.trace_id, port_access)
 
+    @_lifecycle_operation
     async def expose_ports(
         self,
         sandbox_id: str,
@@ -954,6 +1018,7 @@ class AsyncSandboxClient:
             exposed_ports=desired_ports,
         )
 
+    @_lifecycle_operation
     async def unexpose_ports(
         self, sandbox_id: str, ports: list[int]
     ) -> Traced[SandboxInfo]:
@@ -1032,6 +1097,7 @@ class AsyncSandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def suspend(
         self,
         sandbox_id: str,
@@ -1052,6 +1118,7 @@ class AsyncSandboxClient:
             poll_interval,
         )
 
+    @_lifecycle_operation
     async def resume(
         self,
         sandbox_id: str,
@@ -1134,6 +1201,46 @@ class AsyncSandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    async def create_network(
+        self, id: str | None = None, *, cidr: str | None = None
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or range to let Tensorlake assign it."""
+        request = CreateNetworkRequest(id=id, cidr=cidr)
+        try:
+            trace_id, response = await self._rust_client.create_network_async(
+                request.model_dump_json(exclude_none=True)
+            )
+            return Traced(trace_id, NetworkInfo.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def list_networks(self) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        try:
+            trace_id, response = await self._rust_client.list_networks_json_async()
+            data = ListNetworksResponse.model_validate_json(response)
+            return TracedIterator(trace_id, data.networks)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def get_network(self, network_id: str) -> Traced[NetworkDetails]:
+        """Get the network and the private address of each member."""
+        try:
+            trace_id, response = await self._rust_client.get_network_json_async(
+                network_id
+            )
+            return Traced(trace_id, NetworkDetails.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    async def delete_network(self, network_id: str) -> Traced[None]:
+        """Delete an empty private network."""
+        try:
+            trace_id = await self._rust_client.delete_network_async(network_id)
+            return Traced(trace_id, None)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
     async def get_snapshot(self, snapshot_id: str) -> Traced[SnapshotInfo]:
         try:
             trace_id, response_json = await self._rust_client.get_snapshot_json_async(
@@ -1175,6 +1282,7 @@ class AsyncSandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     async def snapshot_and_wait(
         self,
         sandbox_id: str,
@@ -1223,6 +1331,7 @@ class AsyncSandboxClient:
         gpus: int | None = None,
         gpu_model: GpuModel | str | None = None,
         gpu: GpuRequest | None = None,
+        capabilities: list[SandboxCapability] | None = None,
     ) -> Traced[CreateSandboxPoolResponse]:
         """Create a sandbox pool.
 
@@ -1243,6 +1352,7 @@ class AsyncSandboxClient:
             )
 
         request_model = SandboxPoolRequest(
+            capabilities=capabilities,
             image=image,
             resources=CreateSandboxResources(
                 cpus=cpus,
@@ -1359,6 +1469,7 @@ class AsyncSandboxClient:
 
     # --- Connect ---
 
+    @_lifecycle_operation
     async def connect(
         self,
         identifier: str | None = None,
@@ -1460,7 +1571,7 @@ class AsyncSandboxClient:
             _proxy_rust_client=proxy_rust_client,
             _explicit_proxy_url=explicit_proxy_url,
         )
-        sandbox._lifecycle_client = self
+        sandbox._lifecycle_client = _fork_lifecycle_client(self)
         if info is not None:
             sandbox._sandbox_id = info.sandbox_id
             sandbox._trace_id = info.trace_id
@@ -1469,6 +1580,7 @@ class AsyncSandboxClient:
             sandbox._cached_info = cached_info
         return sandbox
 
+    @_lifecycle_operation
     async def create_and_connect(
         self,
         image: str | None = None,
@@ -1491,12 +1603,16 @@ class AsyncSandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         poll_interval: float = DEFAULT_WAIT_POLL_INTERVAL_SEC,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "AsyncSandbox":
         """Create a sandbox, wait for it to start, and return a connection.
 
@@ -1508,6 +1624,14 @@ class AsyncSandboxClient:
         ``cancel_on_timeout=True`` for the previous delete-then-raise
         behaviour, or ``max_pending_secs`` for a server-side bound.
         """
+        if pool_id is not None and (
+            network_membership is not None
+            or allow_in is not None
+            or deny_in is not None
+        ):
+            raise SandboxError(
+                "Network membership and inbound rules cannot be set when claiming a pool sandbox"
+            )
         if pool_id is not None and (
             allow_unauthenticated_access is not None or exposed_ports is not None
         ):
@@ -1525,86 +1649,99 @@ class AsyncSandboxClient:
             )
         )
         request_client = self._with_request_timeout(wait_timeout)
-        deadline = asyncio.get_running_loop().time() + wait_timeout
+        try:
+            deadline = asyncio.get_running_loop().time() + wait_timeout
 
-        if pool_id is not None and auto_resume is not None:
-            raise SandboxError("auto_resume cannot be set when claiming from a pool")
-        requested_name = None if pool_id is not None else name
-        if pool_id is not None:
-            result = await request_client.claim(pool_id, file_systems=file_systems)
-        else:
-            # The server waits on its own state changes and answers as soon
-            # as the sandbox runs, fails, or the request timeout (less a
-            # response grace) runs out. A timed-out sandbox stays queued.
-            result = await request_client._create_and_wait(
-                image=image,
-                cpus=cpus,
-                memory_mb=memory_mb,
-                disk_mb=disk_mb,
-                gpus=gpus,
-                gpu_model=gpu_model,
-                timeout_secs=timeout_secs,
-                entrypoint=entrypoint,
-                allow_internet_access=allow_internet_access,
-                allow_out=allow_out,
-                deny_out=deny_out,
-                snapshot_id=snapshot_id,
-                allow_unauthenticated_access=allow_unauthenticated_access,
-                exposed_ports=exposed_ports,
-                name=name,
-                file_systems=file_systems,
-                gpu=gpu,
-                max_pending_secs=max_pending_secs,
-                auto_resume=auto_resume,
+            if pool_id is not None and capabilities is not None:
+                raise SandboxError(
+                    "capabilities cannot be set when claiming from a pool"
+                )
+            if pool_id is not None and auto_resume is not None:
+                raise SandboxError(
+                    "auto_resume cannot be set when claiming from a pool"
+                )
+            requested_name = None if pool_id is not None else name
+            if pool_id is not None:
+                result = await request_client.claim(pool_id, file_systems=file_systems)
+            else:
+                # The server waits on its own state changes and answers as soon
+                # as the sandbox runs, fails, or the request timeout (less a
+                # response grace) runs out. A timed-out sandbox stays queued.
+                result = await request_client._create_and_wait(
+                    image=image,
+                    cpus=cpus,
+                    memory_mb=memory_mb,
+                    disk_mb=disk_mb,
+                    gpus=gpus,
+                    gpu_model=gpu_model,
+                    timeout_secs=timeout_secs,
+                    entrypoint=entrypoint,
+                    allow_internet_access=allow_internet_access,
+                    allow_out=allow_out,
+                    deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
+                    snapshot_id=snapshot_id,
+                    allow_unauthenticated_access=allow_unauthenticated_access,
+                    exposed_ports=exposed_ports,
+                    name=name,
+                    file_systems=file_systems,
+                    gpu=gpu,
+                    max_pending_secs=max_pending_secs,
+                    capabilities=capabilities,
+                    auto_resume=auto_resume,
+                )
+            if result.status == SandboxStatus.RUNNING:
+                sandbox = await request_client.connect(
+                    result.sandbox_id,
+                    proxy_url=proxy_url,
+                    routing_hint=result.routing_hint,
+                    request_timeout=wait_timeout,
+                    _routing_info=result,
+                )
+                sandbox._sandbox_id = result.sandbox_id
+                sandbox._owns_sandbox = True
+                sandbox._trace_id = result.trace_id
+                sandbox._cached_info = SandboxInfo.model_construct(
+                    sandbox_id=result.sandbox_id,
+                    status=result.status,
+                    ingress_endpoint=result.ingress_endpoint,
+                    sandbox_url=result.sandbox_url,
+                    name=result.name or requested_name,
+                )
+                return sandbox
+            if result.status in (
+                SandboxStatus.SUSPENDED,
+                SandboxStatus.TERMINATED,
+                SandboxStatus.FAILED,
+            ):
+                raise _startup_failure(
+                    result.sandbox_id,
+                    result.status,
+                    error_details=result.error_details,
+                    termination_reason=result.termination_reason or result.reason,
+                )
+            sandbox_id = result.sandbox_id
+            trace_id = result.trace_id
+
+            # A `timeout` answer: the sandbox exists and keeps its place in the
+            # queue. Poll it with whatever budget is left (a zero budget observes
+            # its state once without sleeping).
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            observed = await request_client._wait_for_sandbox(
+                sandbox_id, remaining, poll_interval
             )
-        if result.status == SandboxStatus.RUNNING:
-            sandbox = await request_client.connect(
-                result.sandbox_id,
+            return await request_client._settle_wait(
+                observed,
+                budget=wait_timeout,
                 proxy_url=proxy_url,
-                routing_hint=result.routing_hint,
                 request_timeout=wait_timeout,
-                _routing_info=result,
+                cancel_on_timeout=cancel_on_timeout,
+                requested_name=requested_name,
+                owns_sandbox=True,
+                trace_id=trace_id,
             )
-            sandbox._sandbox_id = result.sandbox_id
-            sandbox._owns_sandbox = True
-            sandbox._lifecycle_client = request_client
-            sandbox._trace_id = result.trace_id
-            sandbox._cached_info = SandboxInfo.model_construct(
-                sandbox_id=result.sandbox_id,
-                status=result.status,
-                ingress_endpoint=result.ingress_endpoint,
-                sandbox_url=result.sandbox_url,
-                name=result.name or requested_name,
-            )
-            return sandbox
-        if result.status in (
-            SandboxStatus.SUSPENDED,
-            SandboxStatus.TERMINATED,
-            SandboxStatus.FAILED,
-        ):
-            raise _startup_failure(
-                result.sandbox_id,
-                result.status,
-                error_details=result.error_details,
-                termination_reason=result.termination_reason or result.reason,
-            )
-        sandbox_id = result.sandbox_id
-        trace_id = result.trace_id
-
-        # A `timeout` answer: the sandbox exists and keeps its place in the
-        # queue. Poll it with whatever budget is left (a zero budget observes
-        # its state once without sleeping).
-        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-        observed = await request_client._wait_for_sandbox(
-            sandbox_id, remaining, poll_interval
-        )
-        return await request_client._settle_wait(
-            observed,
-            budget=wait_timeout,
-            proxy_url=proxy_url,
-            request_timeout=wait_timeout,
-            cancel_on_timeout=cancel_on_timeout,
-            requested_name=requested_name,
-            owns_sandbox=True,
-            trace_id=trace_id,
-        )
+        finally:
+            if request_client is not self:
+                await request_client.close()

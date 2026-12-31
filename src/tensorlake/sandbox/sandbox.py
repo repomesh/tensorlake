@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
+from typing_extensions import Unpack
 
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator, inject_traceparent
 
 from . import _defaults
+from ._handle import _acquire_lifecycle_client, _SandboxHandle
 from .exceptions import (
     RemoteAPIError,
     SandboxConnectionError,
@@ -38,6 +41,9 @@ from .models import (
     ListDirectoryResponse,
     ListProcessesResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     OutputEvent,
     OutputMode,
     OutputResponse,
@@ -47,6 +53,7 @@ from .models import (
     ProcessUser,
     ProcessUserSpec,
     RestartPolicyConfig,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,
@@ -57,6 +64,7 @@ from .models import (
     SnapshotType,
     SnapshotWaitCondition,
     StdinMode,
+    _NetworkClientOptions,
 )
 from .tunnel import DEFAULT_LOCAL_HOST, DEFAULT_TUNNEL_CONNECT_TIMEOUT, TcpTunnel
 
@@ -178,7 +186,7 @@ _GET_OR_CREATE_ATTEMPTS = 4
 _GET_OR_CREATE_RETRY_DELAY_SEC = 0.5
 
 
-class Sandbox:
+class Sandbox(_SandboxHandle["SandboxClient"]):
     """Client for interacting with a running sandbox.
 
     Provides process management, file operations, and I/O streaming
@@ -225,13 +233,13 @@ class Sandbox:
                 )
             proxy_url = _proxy_rust_client.base_url()
 
+        super().__init__()
         self._identifier = sandbox_identifier
         self._sandbox_id: str | None = None
         self._bind_outcome: GetOrCreateOutcome | None = None
+        self._bind_info: SandboxInfo | None = None
         self._trace_id: str | None = None
         self._cached_info: SandboxInfo | None = None
-        self._owns_sandbox: bool = False
-        self._lifecycle_client: SandboxClient | None = None
         self._proxy_url = proxy_url
         self._api_key = api_key
         self._organization_id = organization_id
@@ -284,8 +292,11 @@ class Sandbox:
         else:
             self._proxy_headers["X-Tensorlake-Sandbox-Id"] = sandbox_identifier
 
-    def _rebind_proxy(self, info: SandboxInfo) -> None:
-        self._require_lifecycle_client("refresh proxy routing")
+    def _rebind_proxy(
+        self, info: SandboxInfo, client: SandboxClient | None = None
+    ) -> None:
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         if info.status != SandboxStatus.RUNNING:
             raise SandboxError(
                 f"Sandbox {info.sandbox_id!r} is {info.status.value}; cannot refresh proxy routing"
@@ -295,7 +306,7 @@ class Sandbox:
                 f"Sandbox {info.sandbox_id!r} did not include proxy routing information"
             )
 
-        proxy_url = self._lifecycle_client._rust_client.select_sandbox_proxy_url(
+        proxy_url = client._rust_client.select_sandbox_proxy_url(
             sandbox_id=info.sandbox_id,
             sandbox_url=info.sandbox_url,
             ingress_endpoint=info.ingress_endpoint,
@@ -309,24 +320,29 @@ class Sandbox:
         if self._request_timeout is not None:
             connect_proxy_kwargs["request_timeout_sec"] = self._request_timeout
         try:
-            new_rust_client = self._lifecycle_client._rust_client.connect_proxy(
-                **connect_proxy_kwargs
-            )
+            new_rust_client = client._rust_client.connect_proxy(**connect_proxy_kwargs)
         except Exception as e:
             _raise_as_sandbox_error(e)
 
-        self._rust_client = new_rust_client
-        self._base_url = self._rust_client.base_url()
-        self._set_proxy_transport(proxy_url, info.sandbox_id)
-        self._cached_info = info
-        self._sandbox_id = info.sandbox_id
+        # A concurrent close wins over installing new proxy state.
+        with self._handle_lock:
+            if self._closed:
+                new_rust_client.close()
+                return
+            self._rust_client = new_rust_client
+            self._base_url = self._rust_client.base_url()
+            self._set_proxy_transport(proxy_url, info.sandbox_id)
+            self._cached_info = info
+            self._sandbox_id = info.sandbox_id
 
     def _fresh_running_info_for_rebind(
         self,
         deadline: float,
         poll_interval: float,
+        client: SandboxClient | None = None,
     ) -> SandboxInfo:
-        self._require_lifecycle_client("refresh proxy routing")
+        if client is None:
+            client = self._require_lifecycle_client("refresh proxy routing")
         identifier = self._lifecycle_identifier()
         started = time.monotonic()
         last: SandboxInfo | None = None
@@ -334,10 +350,14 @@ class Sandbox:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            request_client = self._lifecycle_client._with_request_timeout(
-                min(remaining, self._lifecycle_client._request_timeout)
+            request_client = client._with_request_timeout(
+                min(remaining, client._request_timeout)
             )
-            info = request_client.get(identifier).value
+            try:
+                info = request_client.get(identifier).value
+            finally:
+                if request_client is not client:
+                    request_client.close()
             if info.status == SandboxStatus.RUNNING and (
                 info.sandbox_url is not None or self._explicit_proxy_url is not None
             ):
@@ -363,6 +383,50 @@ class Sandbox:
         )
 
     # --- Class-level factory methods ---
+
+    @classmethod
+    def create_network(
+        cls,
+        id: str | None = None,
+        *,
+        cidr: str | None = None,
+        **options: Unpack[_NetworkClientOptions],
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or CIDR for automatic allocation."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.create_network(id, cidr=cidr)
+
+    @classmethod
+    def get_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> Traced[NetworkDetails]:
+        """Get a network and the private address assigned to each member."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.get_network(network_id)
+
+    @classmethod
+    def list_networks(
+        cls, **options: Unpack[_NetworkClientOptions]
+    ) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            return client.list_networks()
+
+    @classmethod
+    def delete_network(
+        cls, network_id: str, **options: Unpack[_NetworkClientOptions]
+    ) -> None:
+        """Delete an empty private network."""
+        from .client import SandboxClient
+
+        with SandboxClient(_internal=True, **options) as client:
+            client.delete_network(network_id)
 
     @overload
     @classmethod
@@ -393,12 +457,19 @@ class Sandbox:
         namespace: str | None = _defaults.NAMESPACE,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         wait: Literal[True] = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "Sandbox": ...
 
     @overload
@@ -430,12 +501,19 @@ class Sandbox:
         namespace: str | None = _defaults.NAMESPACE,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         *,
         wait: Literal[False],
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> PendingSandbox: ...
 
     @classmethod
@@ -466,12 +544,19 @@ class Sandbox:
         namespace: str | None = _defaults.NAMESPACE,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         wait: bool = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "Sandbox | PendingSandbox":
         """Create a new sandbox and return a connected, running handle.
 
@@ -513,14 +598,15 @@ class Sandbox:
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Sandbox timeout in seconds.
             entrypoint: Custom entrypoint command.
-            allow_internet_access: While ``allow_out`` is empty: True (the
-                default) allows all outbound traffic except ``deny_out``
-                matches; False blocks all egress, including DNS. A
-                non-empty ``allow_out`` is default-deny in both modes; the
-                flag then only controls implicit access to the DNS
-                resolver.
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow (IPs, CIDRs, or hostnames).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
             deny_out: Destinations to deny; takes precedence over allow_out.
             pool_id: Pool ID to claim a warm container from.
             snapshot_id: Restore from this snapshot ID.
@@ -586,22 +672,53 @@ class Sandbox:
                 else _defaults.DEFAULT_HTTP_TIMEOUT_SEC
             )
         )
-        client = SandboxClient(
+        with SandboxClient(
             api_url=api_url,
             api_key=api_key,
             organization_id=organization_id,
             project_id=project_id,
             namespace=namespace,
             request_timeout=effective_request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
-        )
-        if not wait:
-            if pool_id is not None:
-                raise SandboxError(
-                    "wait=False cannot be combined with pool_id: a pool claim is "
-                    "answered synchronously"
+        ) as client:
+            if not wait:
+                if pool_id is not None:
+                    raise SandboxError(
+                        "wait=False cannot be combined with pool_id: a pool claim is "
+                        "answered synchronously"
+                    )
+                return client._request_pending(
+                    image=image,
+                    cpus=cpus,
+                    memory_mb=memory_mb,
+                    disk_mb=disk_mb,
+                    gpus=gpus,
+                    gpu_model=gpu_model,
+                    timeout_secs=timeout_secs,
+                    entrypoint=entrypoint,
+                    allow_internet_access=allow_internet_access,
+                    allow_out=allow_out,
+                    deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
+                    snapshot_id=snapshot_id,
+                    allow_unauthenticated_access=allow_unauthenticated_access,
+                    exposed_ports=exposed_ports,
+                    name=name,
+                    file_systems=file_systems,
+                    gpu=gpu,
+                    max_pending_secs=max_pending_secs,
+                    capabilities=capabilities,
+                    auto_resume=auto_resume,
+                    proxy_url=proxy_url,
+                    request_timeout=effective_request_timeout,
+                    owns_sandbox=True,
                 )
-            return client._request_pending(
+            return client.create_and_connect(
                 image=image,
                 cpus=cpus,
                 memory_mb=memory_mb,
@@ -613,43 +730,23 @@ class Sandbox:
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
+                pool_id=pool_id,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
                 exposed_ports=exposed_ports,
+                proxy_url=proxy_url,
+                request_timeout=effective_request_timeout,
                 name=name,
                 file_systems=file_systems,
                 gpu=gpu,
                 max_pending_secs=max_pending_secs,
+                capabilities=capabilities,
                 auto_resume=auto_resume,
-                proxy_url=proxy_url,
-                request_timeout=effective_request_timeout,
-                owns_sandbox=True,
+                cancel_on_timeout=cancel_on_timeout,
             )
-        return client.create_and_connect(
-            image=image,
-            cpus=cpus,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            gpus=gpus,
-            gpu_model=gpu_model,
-            timeout_secs=timeout_secs,
-            entrypoint=entrypoint,
-            allow_internet_access=allow_internet_access,
-            allow_out=allow_out,
-            deny_out=deny_out,
-            pool_id=pool_id,
-            snapshot_id=snapshot_id,
-            allow_unauthenticated_access=allow_unauthenticated_access,
-            exposed_ports=exposed_ports,
-            proxy_url=proxy_url,
-            request_timeout=effective_request_timeout,
-            name=name,
-            file_systems=file_systems,
-            gpu=gpu,
-            max_pending_secs=max_pending_secs,
-            auto_resume=auto_resume,
-            cancel_on_timeout=cancel_on_timeout,
-        )
 
     @classmethod
     def connect(
@@ -664,6 +761,9 @@ class Sandbox:
         project_id: str | None = None,
         namespace: str | None = _defaults.NAMESPACE,
         request_timeout: float | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "Sandbox":
         """Attach to an existing sandbox and return a connected handle.
 
@@ -686,7 +786,7 @@ class Sandbox:
         """
         from .client import SandboxClient
 
-        client = SandboxClient(
+        with SandboxClient(
             api_url=api_url,
             api_key=api_key,
             organization_id=organization_id,
@@ -697,14 +797,17 @@ class Sandbox:
                 if request_timeout is not None
                 else _defaults.DEFAULT_HTTP_TIMEOUT_SEC
             ),
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
             _internal=True,
-        )
-        return client.connect(
-            sandbox_id,
-            proxy_url=proxy_url,
-            routing_hint=routing_hint,
-            request_timeout=request_timeout,
-        )
+        ) as client:
+            return client.connect(
+                sandbox_id,
+                proxy_url=proxy_url,
+                routing_hint=routing_hint,
+                request_timeout=request_timeout,
+            )
 
     @classmethod
     def get_or_create(
@@ -734,9 +837,16 @@ class Sandbox:
         namespace: str | None = _defaults.NAMESPACE,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "Sandbox":
         """Return the one sandbox bound to ``name``. Create it on first use.
 
@@ -757,7 +867,9 @@ class Sandbox:
            in flight), wait until it is ``Running``, the same way
            :meth:`create` blocks for its own caller.
         5. When the sandbox is suspended, ``resume()`` it. Disable with
-           ``resume=False``.
+           ``resume=False``. When ``resume`` is ``False``, proxy traffic
+           wakes the sandbox if ``auto_resume`` is enabled. Otherwise call
+           ``resume()`` first.
 
         Concurrent callers that use the same name all converge on the same
         sandbox. The configuration arguments (``image``, ``cpus``, ...)
@@ -765,8 +877,10 @@ class Sandbox:
         is returned as-is, with whatever configuration it already has.
 
         The returned handle records what the call did in
-        :attr:`bind_outcome`: ``"created"``, ``"attached"``, or
-        ``"resumed"``. See :data:`~tensorlake.sandbox.GetOrCreateOutcome`.
+        :attr:`bind_outcome` (``"created"``, ``"attached"``, or
+        ``"resumed"``) and keeps the bind-time info in :attr:`bind_info`.
+        For an existing sandbox, the handle routes proxy traffic from
+        :attr:`bind_info`. See :data:`~tensorlake.sandbox.GetOrCreateOutcome`.
 
         For about a second after ``terminate()``, the name still resolves
         and the sandbox still reports ``running``. A ``get_or_create`` in
@@ -780,8 +894,9 @@ class Sandbox:
                 ``f"agent-{session_id}"``.
             resume: If True (the default), resume a suspended sandbox before
                 returning, so the handle is immediately usable. If False,
-                the returned handle can point at a suspended sandbox; call
-                ``resume()`` yourself before you run anything.
+                the returned handle can point at a suspended sandbox. Proxy
+                traffic wakes the sandbox when ``auto_resume`` is enabled;
+                otherwise call ``resume()`` first.
 
         All other arguments match :meth:`create` and are used only when a
         new sandbox must be created. ``pool_id`` is the one exception: a
@@ -809,6 +924,9 @@ class Sandbox:
             "project_id": project_id,
             "namespace": namespace,
             "request_timeout": request_timeout,
+            "oidc_token": oidc_token,
+            "oidc_policy_id": oidc_policy_id,
+            "oidc_audience": oidc_audience,
         }
         wait_timeout = (
             request_timeout
@@ -822,100 +940,113 @@ class Sandbox:
                 # not connectable yet (for example, the name's previous
                 # holder is still terminating). Give the server a moment.
                 time.sleep(_GET_OR_CREATE_RETRY_DELAY_SEC * attempt)
-            try:
+            # Release abandoned lookups on errors, cancellation, and retries.
+            with ExitStack() as lookup:
                 try:
-                    sandbox = cls.connect(name, **connect_kwargs)
-                except SandboxNotRoutableError:
-                    # Another caller's create is still starting the sandbox,
-                    # so it has no proxy routing (sandbox_url) yet. Match
-                    # create(): wait until connect can bind to it.
-                    sandbox = cls._connect_when_routable(
-                        name, connect_kwargs, wait_timeout
-                    )
-                    if sandbox is None:
-                        # The starting sandbox disappeared or terminated;
-                        # the name may be free again.
+                    try:
+                        sandbox = cls.connect(name, **connect_kwargs)
+                    except SandboxNotRoutableError:
+                        # Another caller's create is still starting the sandbox,
+                        # so it has no proxy routing (sandbox_url) yet. Match
+                        # create(): wait until connect can bind to it.
+                        sandbox = cls._connect_when_routable(
+                            name, connect_kwargs, wait_timeout
+                        )
+                        if sandbox is None:
+                            # The starting sandbox disappeared or terminated;
+                            # the name may be free again.
+                            continue
+                    lookup.callback(sandbox.close)
+                    # connect() caches the info it fetched to set up routing. With
+                    # an explicit proxy_url, connect() skips resolution and leaves
+                    # _cached_info unset; fetch info() to verify the name exists.
+                    info = sandbox._cached_info
+                    if info is None:
+                        info = sandbox.info()
+                    status = info.status
+                except SandboxNotFoundError:
+                    lookup.close()
+                    try:
+                        created = cls.create(
+                            image=image,
+                            cpus=cpus,
+                            memory_mb=memory_mb,
+                            disk_mb=disk_mb,
+                            gpus=gpus,
+                            gpu_model=gpu_model,
+                            timeout_secs=timeout_secs,
+                            entrypoint=entrypoint,
+                            allow_internet_access=allow_internet_access,
+                            allow_out=allow_out,
+                            deny_out=deny_out,
+                            allow_in=allow_in,
+                            deny_in=deny_in,
+                            network_membership=network_membership,
+                            snapshot_id=snapshot_id,
+                            allow_unauthenticated_access=allow_unauthenticated_access,
+                            exposed_ports=exposed_ports,
+                            proxy_url=proxy_url,
+                            request_timeout=request_timeout,
+                            name=name,
+                            file_systems=file_systems,
+                            api_key=api_key,
+                            api_url=api_url,
+                            organization_id=organization_id,
+                            project_id=project_id,
+                            namespace=namespace,
+                            gpu=gpu,
+                            max_pending_secs=max_pending_secs,
+                            capabilities=capabilities,
+                            auto_resume=auto_resume,
+                            oidc_token=oidc_token,
+                            oidc_policy_id=oidc_policy_id,
+                            oidc_audience=oidc_audience,
+                        )
+                    except RemoteAPIError as e:
+                        if e.status_code != 409:
+                            raise
+                        # Lost the create race: another caller claimed the name
+                        # first. Loop back and attach to the winner.
+                        last_conflict = e
                         continue
-                # With an explicit proxy_url, connect skips resolution and
-                # cannot see that the name is free; this info() call is then
-                # the existence check that routes a free name to the create
-                # step below. Otherwise connect already cached the info, so
-                # this adds no request.
-                status = sandbox.info().status
-            except SandboxNotFoundError:
-                try:
-                    created = cls.create(
-                        image=image,
-                        cpus=cpus,
-                        memory_mb=memory_mb,
-                        disk_mb=disk_mb,
-                        gpus=gpus,
-                        gpu_model=gpu_model,
-                        timeout_secs=timeout_secs,
-                        entrypoint=entrypoint,
-                        allow_internet_access=allow_internet_access,
-                        allow_out=allow_out,
-                        deny_out=deny_out,
-                        snapshot_id=snapshot_id,
-                        allow_unauthenticated_access=allow_unauthenticated_access,
-                        exposed_ports=exposed_ports,
-                        proxy_url=proxy_url,
-                        request_timeout=request_timeout,
-                        name=name,
-                        file_systems=file_systems,
-                        api_key=api_key,
-                        api_url=api_url,
-                        organization_id=organization_id,
-                        project_id=project_id,
-                        namespace=namespace,
-                        gpu=gpu,
-                        max_pending_secs=max_pending_secs,
-                        auto_resume=auto_resume,
-                    )
-                except RemoteAPIError as e:
-                    if e.status_code != 409:
-                        raise
-                    # Lost the create race: another caller claimed the name
-                    # first. Loop back and attach to the winner.
-                    last_conflict = e
-                    continue
-                created._bind_outcome = "created"
-                return created
-            if status == SandboxStatus.PENDING:
-                # Another caller's create is still starting this sandbox.
-                # Match create(): block until Running, then pick up fresh
-                # proxy routing before handing the sandbox out.
-                info = sandbox._fresh_running_info_for_rebind(
-                    time.monotonic() + wait_timeout, poll_interval=0.5
-                )
-                sandbox._rebind_proxy(info)
-            elif resume and status in (
-                SandboxStatus.SUSPENDING,
-                SandboxStatus.SUSPENDED,
-            ):
-                if status == SandboxStatus.SUSPENDING:
-                    # The server rejects resume while a suspend is still in
-                    # progress; wait for the suspend to settle first.
-                    status = cls._wait_out_suspending(sandbox, wait_timeout, name)
-                if status == SandboxStatus.SUSPENDED:
-                    sandbox.resume(timeout=wait_timeout)
-                elif status == SandboxStatus.TERMINATED:
-                    # The sandbox died while suspending; the name may be
-                    # free again.
-                    continue
-                else:
-                    # Another caller resumed it first. The resumed sandbox
-                    # may live elsewhere, so this handle's routing from
-                    # before the suspend is stale. Match the PENDING
-                    # branch: block until Running with fresh proxy routing.
+                    created._bind_outcome = "created"
+                    created._bind_info = None
+                    return created
+                if status == SandboxStatus.PENDING:
+                    # Another caller's create is still starting this sandbox.
+                    # Block until Running and refresh proxy routing before returning.
                     info = sandbox._fresh_running_info_for_rebind(
                         time.monotonic() + wait_timeout, poll_interval=0.5
                     )
                     sandbox._rebind_proxy(info)
-                sandbox._bind_outcome = "resumed"
+                    sandbox._bind_outcome = "attached"
+                elif resume and status in (
+                    SandboxStatus.SUSPENDING,
+                    SandboxStatus.SUSPENDED,
+                ):
+                    if status == SandboxStatus.SUSPENDING:
+                        # The server rejects resume while a suspend is still in
+                        # progress; wait for the suspend to settle first.
+                        status = cls._wait_out_suspending(sandbox, wait_timeout, name)
+                    if status == SandboxStatus.SUSPENDED:
+                        info = sandbox._resume_and_rebind(timeout=wait_timeout)
+                    elif status == SandboxStatus.TERMINATED:
+                        # The sandbox died while suspending; the name may be
+                        # free again.
+                        continue
+                    else:
+                        # Another caller resumed it first. Wait until Running and
+                        # refresh proxy routing from the server response.
+                        info = sandbox._fresh_running_info_for_rebind(
+                            time.monotonic() + wait_timeout, poll_interval=0.5
+                        )
+                        sandbox._rebind_proxy(info)
+                    sandbox._bind_outcome = "resumed"
+                else:
+                    sandbox._bind_outcome = "attached"
+                sandbox._bind_info = info
+                lookup.pop_all()
                 return sandbox
-            sandbox._bind_outcome = "attached"
-            return sandbox
         raise SandboxError(
             f"get_or_create({name!r}): the name is claimed, but its sandbox "
             f"could not be attached to after {_GET_OR_CREATE_ATTEMPTS} attempts"
@@ -940,8 +1071,7 @@ class Sandbox:
         deadline = time.monotonic() + wait_timeout
         while time.monotonic() < deadline:
             time.sleep(0.5)
-            # info() serves the cached SUSPENDING info from connect(); the
-            # status accessor always fetches fresh state from the server.
+            # Read status from the server on each poll.
             status = sandbox.status
             if status != SandboxStatus.SUSPENDING:
                 return status
@@ -1013,7 +1143,7 @@ class Sandbox:
         """
         from .client import SandboxClient
 
-        client = SandboxClient(
+        with SandboxClient(
             api_url=api_url,
             api_key=api_key,
             organization_id=organization_id,
@@ -1021,8 +1151,8 @@ class Sandbox:
             namespace=namespace,
             request_timeout=request_timeout,
             _internal=True,
-        )
-        return client.get_snapshot(snapshot_id).value
+        ) as client:
+            return client.get_snapshot(snapshot_id).value
 
     @classmethod
     def delete_snapshot(
@@ -1049,7 +1179,7 @@ class Sandbox:
         """
         from .client import SandboxClient
 
-        client = SandboxClient(
+        with SandboxClient(
             api_url=api_url,
             api_key=api_key,
             organization_id=organization_id,
@@ -1057,8 +1187,8 @@ class Sandbox:
             namespace=namespace,
             request_timeout=request_timeout,
             _internal=True,
-        )
-        client.delete_snapshot(snapshot_id)
+        ) as client:
+            client.delete_snapshot(snapshot_id)
 
     @classmethod
     def list(
@@ -1086,7 +1216,7 @@ class Sandbox:
         """
         from .client import SandboxClient
 
-        client = SandboxClient(
+        with SandboxClient(
             api_url=api_url,
             api_key=api_key,
             organization_id=organization_id,
@@ -1094,17 +1224,10 @@ class Sandbox:
             namespace=namespace,
             request_timeout=request_timeout,
             _internal=True,
-        )
-        return client.list()
+        ) as client:
+            return client.list()
 
     # --- Instance lifecycle methods ---
-
-    def _require_lifecycle_client(self, operation: str) -> None:
-        if self._lifecycle_client is None:
-            raise SandboxError(
-                f"Cannot {operation}: no lifecycle client available. "
-                "Use Sandbox.create() or Sandbox.connect() to get a lifecycle-aware handle."
-            )
 
     def suspend(
         self,
@@ -1127,10 +1250,32 @@ class Sandbox:
             SandboxError: If the sandbox does not suspend within timeout,
                 or terminates unexpectedly.
         """
-        self._require_lifecycle_client("suspend")
-        self._lifecycle_client.suspend(
-            self.sandbox_id, wait=wait, timeout=timeout, poll_interval=poll_interval
-        )
+        with self._lifecycle_target("suspend") as (client, sandbox_id):
+            client.suspend(
+                sandbox_id, wait=wait, timeout=timeout, poll_interval=poll_interval
+            )
+
+    def _resume_and_rebind(
+        self,
+        timeout: float = 300,
+        poll_interval: float = 1.0,
+    ) -> SandboxInfo:
+        """Resume this sandbox, wait until Running, rebind proxy routing, and return the info."""
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client("resume")
+        ) as client:
+            deadline = time.monotonic() + timeout
+            remaining = max(0.0, deadline - time.monotonic())
+            client.resume(
+                self._lifecycle_identifier(),
+                wait=True,
+                timeout=remaining,
+                poll_interval=poll_interval,
+            )
+            info = self._fresh_running_info_for_rebind(deadline, poll_interval, client)
+            if not self._closed:
+                self._rebind_proxy(info, client)
+            return info
 
     def resume(
         self,
@@ -1159,18 +1304,16 @@ class Sandbox:
             SandboxError: If the sandbox does not resume within timeout,
                 or terminates unexpectedly.
         """
-        self._require_lifecycle_client("resume")
-        deadline = time.monotonic() + timeout
-        remaining = max(0.0, deadline - time.monotonic())
-        self._lifecycle_client.resume(
-            self._lifecycle_identifier(),
-            wait=wait,
-            timeout=remaining,
-            poll_interval=poll_interval,
-        )
-        if wait:
-            info = self._fresh_running_info_for_rebind(deadline, poll_interval)
-            self._rebind_proxy(info)
+        if not wait or self._closed:
+            client = self._require_lifecycle_client("resume")
+            client.resume(
+                self._lifecycle_identifier(),
+                wait=wait,
+                timeout=max(0.0, timeout),
+                poll_interval=poll_interval,
+            )
+            return
+        self._resume_and_rebind(timeout=timeout, poll_interval=poll_interval)
 
     def attach_file_system(
         self,
@@ -1202,8 +1345,8 @@ class Sandbox:
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("attach_file_system")
-        traced = self._lifecycle_client.attach_file_system(
+        client = self._require_lifecycle_client("attach_file_system")
+        traced = client.attach_file_system(
             self._lifecycle_identifier(),
             file_system_id,
             mount_path,
@@ -1226,10 +1369,8 @@ class Sandbox:
         Returns:
             Traced[SandboxInfo] with this sandbox's updated file systems.
         """
-        self._require_lifecycle_client("detach_file_system")
-        traced = self._lifecycle_client.detach_file_system(
-            self._lifecycle_identifier(), mount_path
-        )
+        client = self._require_lifecycle_client("detach_file_system")
+        traced = client.detach_file_system(self._lifecycle_identifier(), mount_path)
         self._sandbox_id = traced.sandbox_id
         self._cached_info = traced.value
         return traced
@@ -1241,8 +1382,8 @@ class Sandbox:
             The file systems mounted into this sandbox, each with its
             ``file_system_id`` and guest ``mount_path``.
         """
-        self._require_lifecycle_client("list_file_systems")
-        info = self._lifecycle_client.get(self._lifecycle_identifier()).value
+        client = self._require_lifecycle_client("list_file_systems")
+        info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.file_systems
@@ -1263,8 +1404,8 @@ class Sandbox:
         Returns:
             Traced[CopySandboxResponse] with copy results.
         """
-        self._require_lifecycle_client("copy")
-        return self._lifecycle_client.copy(
+        client = self._require_lifecycle_client("copy")
+        return client.copy(
             self._lifecycle_identifier(),
             times=times,
             request_timeout=request_timeout,
@@ -1297,22 +1438,32 @@ class Sandbox:
         Raises:
             SandboxError: If the snapshot fails or times out.
         """
-        self._require_lifecycle_client("checkpoint")
-        snapshot_type = (
-            SnapshotType(checkpoint_type.value) if checkpoint_type is not None else None
-        )
-        if not wait:
-            self._lifecycle_client.snapshot(
-                self.sandbox_id, snapshot_type=snapshot_type
+        with self._lifecycle_target("checkpoint") as (client, sandbox_id):
+            snapshot_type = (
+                SnapshotType(checkpoint_type.value)
+                if checkpoint_type is not None
+                else None
             )
-            return None
-        return self._lifecycle_client.snapshot_and_wait(
-            self.sandbox_id,
-            timeout=timeout,
-            poll_interval=poll_interval,
-            snapshot_type=snapshot_type,
-            wait_until=wait_until,
-        ).value
+            if not wait:
+                client.snapshot(sandbox_id, snapshot_type=snapshot_type)
+                return None
+            return client.snapshot_and_wait(
+                sandbox_id,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                snapshot_type=snapshot_type,
+                wait_until=wait_until,
+            ).value
+
+    @contextmanager
+    def _lifecycle_target(self, operation: str) -> Iterator[tuple[SandboxClient, str]]:
+        """Keep name resolution and the following request on the same transport."""
+        with _acquire_lifecycle_client(
+            self._require_lifecycle_client(operation)
+        ) as client:
+            if self._sandbox_id is None and self._cached_info is None:
+                self._cached_info = client.get(self._identifier).value
+            yield client, self._lifecycle_identifier()
 
     def list_snapshots(self) -> TracedIterator[SnapshotInfo]:
         """List snapshots taken from this sandbox.
@@ -1320,8 +1471,8 @@ class Sandbox:
         Returns:
             TracedIterator[SnapshotInfo] — iterable over this sandbox's snapshots.
         """
-        self._require_lifecycle_client("list_snapshots")
-        return self._lifecycle_client.list_sandbox_snapshots(self.sandbox_id)
+        with self._lifecycle_target("list_snapshots") as (client, sandbox_id):
+            return client.list_sandbox_snapshots(sandbox_id)
 
     def get_logs(
         self,
@@ -1334,36 +1485,32 @@ class Sandbox:
         body: str | None = None,
     ) -> Traced[SandboxLogsResponse]:
         """Read persisted logs for this sandbox."""
-        self._require_lifecycle_client("get_logs")
-        traced = self._lifecycle_client.get_logs(
-            self.sandbox_id,
-            levels=levels,
-            process_ids=process_ids,
-            next_token=next_token,
-            head=head,
-            tail=tail,
-            body=body,
-        )
-        self._trace_id = traced.trace_id
-        return traced
+        with self._lifecycle_target("get_logs") as (client, sandbox_id):
+            traced = client.get_logs(
+                sandbox_id,
+                levels=levels,
+                process_ids=process_ids,
+                next_token=next_token,
+                head=head,
+                tail=tail,
+                body=body,
+            )
+            self._trace_id = traced.trace_id
+            return traced
 
     def list_log_processes(self) -> Traced[SandboxProcessLogFiltersResponse]:
         """List processes available as persisted-log filters for this sandbox."""
-        self._require_lifecycle_client("list_log_processes")
-        traced = self._lifecycle_client.list_log_processes(self.sandbox_id)
-        self._trace_id = traced.trace_id
-        return traced
+        with self._lifecycle_target("list_log_processes") as (client, sandbox_id):
+            traced = client.list_log_processes(sandbox_id)
+            self._trace_id = traced.trace_id
+            return traced
 
     def _fetch_info(self) -> SandboxInfo:
         """Fetch and cache sandbox info from the server (lazy, once per instance)."""
         if self._cached_info is None:
-            if self._lifecycle_client is None:
-                raise SandboxError(
-                    "Cannot resolve sandbox info: no lifecycle client available. "
-                    "Connect via SandboxClient.connect() to enable sandbox_id and name lookup."
-                )
+            client = self._require_lifecycle_client("resolve sandbox info")
             lookup_id = self._sandbox_id or self._identifier
-            self._cached_info = self._lifecycle_client.get(lookup_id).value
+            self._cached_info = client.get(lookup_id).value
         return self._cached_info
 
     def info(self) -> SandboxInfo:
@@ -1375,10 +1522,8 @@ class Sandbox:
         Raises:
             SandboxError: If no lifecycle client is available.
         """
-        self._require_lifecycle_client("info")
-        self._cached_info = self._lifecycle_client.get(
-            self._lifecycle_identifier()
-        ).value
+        client = self._require_lifecycle_client("info")
+        self._cached_info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = self._cached_info.sandbox_id
         return self._cached_info
 
@@ -1413,6 +1558,20 @@ class Sandbox:
         return self._bind_outcome
 
     @property
+    def bind_info(self) -> SandboxInfo | None:
+        """Snapshot of the sandbox info that :meth:`get_or_create` used for routing.
+
+        - ``"attached"``: the info from :meth:`connect`, or from the poll that
+          saw ``running`` when the sandbox was ``pending``.
+        - ``"resumed"``: the info from the poll that saw ``running``.
+        - ``"created"``, :meth:`create`, or :meth:`connect`: ``None``.
+
+        This value stays fixed after bind time. Call :meth:`info` to fetch
+        live data from the server.
+        """
+        return self._bind_info
+
+    @property
     def trace_id(self) -> str | None:
         """W3C traceparent trace ID from the create/claim request, or None if not available."""
         return self._trace_id
@@ -1432,8 +1591,8 @@ class Sandbox:
     @property
     def status(self) -> SandboxStatus:
         """Current sandbox status fetched fresh from the server."""
-        self._require_lifecycle_client("read_status")
-        info = self._lifecycle_client.get(self._lifecycle_identifier()).value
+        client = self._require_lifecycle_client("read_status")
+        info = client.get(self._lifecycle_identifier()).value
         self._sandbox_id = info.sandbox_id
         self._cached_info = info
         return info.status
@@ -1489,7 +1648,7 @@ class Sandbox:
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.
@@ -1507,7 +1666,7 @@ class Sandbox:
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("update")
+        client = self._require_lifecycle_client("update")
         resource_options = (
             dict(
                 cpus=cpus,
@@ -1520,7 +1679,7 @@ class Sandbox:
             if any(value is not None for value in (cpus, memory_mb, disk_mb))
             else {}
         )
-        traced = self._lifecycle_client.update_sandbox(
+        traced = client.update_sandbox(
             self._lifecycle_identifier(),
             **resource_options,
             name=name,
@@ -1560,8 +1719,8 @@ class Sandbox:
             RemoteAPIError: The API rejected the request.
             SandboxConnectionError: The server is unreachable.
         """
-        self._require_lifecycle_client("wait_for_resource_resize")
-        traced = self._lifecycle_client.wait_for_resource_resize(
+        client = self._require_lifecycle_client("wait_for_resource_resize")
+        traced = client.wait_for_resource_resize(
             self._lifecycle_identifier(),
             generation,
             timeout=timeout,
@@ -1582,23 +1741,21 @@ class Sandbox:
         the client is closed and the sandbox keeps running.
         """
         if self._owns_sandbox:
-            self.terminate()
+            self._terminate(automatic=True)
         else:
             self.close()
 
-    def close(self):
-        """Close the client connection. The sandbox keeps running."""
-        self._rust_client.close()
+    def terminate(self) -> None:
+        """Delete the sandbox and release owned clients even if deletion fails."""
+        self._terminate(automatic=False)
 
-    def terminate(self):
-        """Terminate the sandbox and close the connection."""
-        lifecycle_client = self._lifecycle_client
-        delete_identifier = self._sandbox_id or self._identifier
-        self._owns_sandbox = False
-        self._lifecycle_client = None
-        self.close()
-        if lifecycle_client is not None:
-            lifecycle_client.delete(delete_identifier)
+    def _terminate(self, *, automatic: bool) -> None:
+        client = self._take_client_for_termination(automatic=automatic)
+        if client is not None:
+            try:
+                client.delete(self._sandbox_id or self._identifier)
+            finally:
+                client.close()
 
     @staticmethod
     def _build_command_payload(
@@ -2301,6 +2458,7 @@ class Sandbox:
         connect_timeout: float = 10.0,
     ):
         """Attach to an existing PTY session and return a high-level handle."""
+        self._require_open_proxy()
         from .pty import build_pty_connection
 
         pty = build_pty_connection(
@@ -2342,29 +2500,32 @@ class Sandbox:
         connect_timeout: float = 10.0,
     ):
         """Create a PTY session, connect immediately, and return its handle."""
-        traced_session = self.create_pty_session(
-            command=command,
-            args=args,
-            env=env,
-            working_dir=working_dir,
-            rows=rows,
-            cols=cols,
-        )
-        session = traced_session.value
-        try:
-            return self.connect_pty(
-                session["session_id"],
-                session["token"],
-                on_data=on_data,
-                on_exit=on_exit,
-                connect_timeout=connect_timeout,
+        with self._acquire_proxy() as proxy:
+            traced_session = proxy.create_pty_session(
+                command=command,
+                args=args,
+                env=env,
+                working_dir=working_dir,
+                rows=rows,
+                cols=cols,
             )
-        except Exception:
+            session = traced_session.value
             try:
-                self._delete_pty_session(session["session_id"], timeout=connect_timeout)
+                return proxy.connect_pty(
+                    session["session_id"],
+                    session["token"],
+                    on_data=on_data,
+                    on_exit=on_exit,
+                    connect_timeout=connect_timeout,
+                )
             except Exception:
-                pass
-            raise
+                try:
+                    proxy._delete_pty_session(
+                        session["session_id"], timeout=connect_timeout
+                    )
+                except Exception:
+                    pass
+                raise
 
     def create_tunnel(
         self,
@@ -2381,6 +2542,7 @@ class Sandbox:
         ``remote_port``; pass ``0`` to bind an ephemeral port. Close the
         returned :class:`~tensorlake.sandbox.TcpTunnel` when done.
         """
+        self._require_open_proxy()
         return TcpTunnel.listen(
             base_url=self._base_url,
             ws_headers=self._proxy_headers,
@@ -2398,6 +2560,7 @@ class Sandbox:
         connect_timeout: float = 10.0,
     ):
         """Connect to a sandbox VNC session for programmatic desktop control."""
+        self._require_open_proxy()
         from .desktop import Desktop
 
         if RustCloudSandboxDesktopClient is None:

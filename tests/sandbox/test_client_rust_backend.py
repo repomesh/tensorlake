@@ -11,10 +11,12 @@ from tensorlake.sandbox import (
     PendingSandbox,
     PoolInUseError,
     Sandbox,
+    SandboxCapability,
     SandboxInfo,
     SandboxNotFoundError,
     SandboxNotRoutableError,
     SandboxPending,
+    SandboxPoolInfo,
     SandboxStatus,
     SnapshotStatus,
     SnapshotType,
@@ -76,6 +78,10 @@ class _FakeRustClient:
         self.connect_proxy_calls: list[dict] = []
         self.wait_calls: list[dict] = []
         self.delete_calls: list[str] = []
+
+    def __copy__(self):
+        # This spy has no close state. Copies record calls on the same backend.
+        return self
 
     def close(self):
         return None
@@ -261,6 +267,10 @@ class _FakeProxyClient:
 
 class _RecordingCreateRustClient:
     instances = []
+
+    def __copy__(self):
+        # Like the native pool, the request history is shared by all owners.
+        return self
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -1041,12 +1051,18 @@ class TestSandboxClientRustBackend(unittest.TestCase):
         listed = list(client.list())
         self.assertEqual(listed[0].network_policy, expected)
 
-    def test_sandbox_info_ignores_request_side_network_key(self):
-        # ``network`` is the create/update request key. The server never
-        # reports the policy under it, so it must not populate the model.
+    def test_sandbox_info_separates_network_membership_from_policy(self):
         payload = _sandbox_info_payload("sbx-1")
-        payload["network"] = {"allow_internet_access": False}
-        self.assertIsNone(SandboxInfo.model_validate(payload).network_policy)
+        payload["network"] = {
+            "network": "build-net",
+            "address": "10.42.0.10",
+            "cidr": "10.42.0.0/24",
+        }
+        payload["virtual_ip"] = "100.64.0.19"
+        info = SandboxInfo.model_validate(payload)
+        self.assertIsNone(info.network_policy)
+        self.assertEqual(info.network_membership.address, "10.42.0.10")
+        self.assertEqual(info.virtual_ip, "100.64.0.19")
 
     def test_connect_prefers_server_sandbox_url_when_proxy_url_omitted(self):
         client = SandboxClient(api_url="https://api.tensorlake.ai", api_key="k")
@@ -2361,6 +2377,21 @@ class TestSandboxClientRustBackend(unittest.TestCase):
             ):
                 client.snapshot_and_wait("sbx-1", poll_interval=0)
             get.assert_not_called()
+
+
+class TestSandboxCapabilityCompatibility(unittest.TestCase):
+    def test_future_capabilities_decode_to_unknown(self):
+        scope = {"namespace": "default", "capabilities": ["nested-virt", "future-cap"]}
+        resources = {"cpus": 1.0, "memory_mb": 1024, "disk_mb": 10240}
+        for model, payload in (
+            (SandboxInfo, {"id": "sbx", "status": "running", "resources": resources}),
+            (SandboxPoolInfo, {"id": "pool", "image": "test", "resources": resources}),
+            (SnapshotInfo, {"id": "snap", "sandbox_id": "sbx", "status": "completed"}),
+        ):
+            with self.subTest(model=model.__name__):
+                info = model.model_validate_json(json.dumps({**scope, **payload}))
+                self.assertIs(info.capabilities[0], SandboxCapability.NESTED_VIRT)
+                self.assertIs(info.capabilities[1], SandboxCapability.UNKNOWN)
 
 
 class TestSnapshotStatusCompatibility(unittest.TestCase):

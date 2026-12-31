@@ -28,7 +28,6 @@ mod error;
 mod http;
 mod output;
 mod project;
-mod python_ast;
 
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -48,6 +47,7 @@ use error::CliError;
     after_help = "\
 Authentication:
   Use --api-key or TENSORLAKE_API_KEY for API key authentication
+  Use --oidc-token / --oidc-token-file / --oidc-policy-id (or GitHub Actions / Vercel OIDC) for OIDC workload authentication
   Use --pat or TENSORLAKE_PAT for Personal Access Token authentication
   Use 'tl login' to obtain a PAT interactively
 
@@ -57,6 +57,11 @@ Contexts:
   Tokens go to the OS keychain; set TENSORLAKE_TOKEN_STORAGE=file to keep them in a file"
 )]
 struct Cli {
+    /// Print the third-party licenses and notices bundled with this release
+    #[cfg(bundled_notices)]
+    #[arg(long)]
+    third_party_notices: bool,
+
     /// Show detailed error information and stack traces
     #[arg(long, env = "TENSORLAKE_DEBUG")]
     debug: bool,
@@ -76,6 +81,22 @@ struct Cli {
     /// The Tensorlake Personal Access Token
     #[arg(long = "pat", env = "TENSORLAKE_PAT", hide_env_values = true)]
     personal_access_token: Option<String>,
+
+    /// External OIDC JWT to exchange for a short-lived Tensorlake workload token
+    #[arg(long, env = "TENSORLAKE_OIDC_TOKEN", hide_env_values = true)]
+    oidc_token: Option<String>,
+
+    /// Path to a file containing an external OIDC JWT (for example a Kubernetes ServiceAccount token)
+    #[arg(long, env = "TENSORLAKE_OIDC_TOKEN_FILE")]
+    oidc_token_file: Option<std::path::PathBuf>,
+
+    /// OIDC trust policy ID (oidc_pol_...) to use during token exchange
+    #[arg(long, env = "TENSORLAKE_OIDC_POLICY_ID")]
+    oidc_policy_id: Option<String>,
+
+    /// Expected OIDC audience when requesting ambient tokens (default: https://api.tensorlake.ai)
+    #[arg(long, env = "TENSORLAKE_OIDC_AUDIENCE")]
+    oidc_audience: Option<String>,
 
     /// The namespace to use
     #[arg(long, env = "INDEXIFY_NAMESPACE")]
@@ -146,93 +167,13 @@ enum Commands {
         no_confirm: bool,
     },
 
-    /// Create a new Tensorlake application
-    #[command(hide = true)]
-    New {
-        /// Application name
-        name: String,
-
-        /// Overwrite existing files
-        #[arg(short, long)]
-        force: bool,
-
-        /// Application language (python/py or typescript/ts)
-        #[arg(long, value_enum, default_value = "python")]
-        language: commands::new::Language,
-    },
-
-    /// Deploy applications to Tensorlake Cloud
-    #[command(hide = true)]
-    Deploy {
-        /// Deployment arguments; TypeScript ESM applications are bundled directly by tl
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-
-    /// Build Docker images for applications defined in an application file
-    #[clap(hide = true)]
-    BuildImages {
-        /// Path to the application .py file
-        application_file_path: String,
-
-        /// Remote registry to push images to (e.g. ghcr.io/myorg, 123456789012.dkr.ecr.region.amazonaws.com)
-        #[arg(short, long)]
-        repository: Option<String>,
-
-        /// Tag to use for built images (overrides the tag defined in the image)
-        #[arg(short, long)]
-        tag: Option<String>,
-
-        /// Build only the image with this name
-        #[arg(short = 'i', long)]
-        image_name: Option<String>,
-
-        /// Name for the build stage added to the FROM directive as AS <stage> (default: tensorlake-image)
-        #[arg(short, long, default_value = "tensorlake-image")]
-        stage: String,
-
-        /// Path to a MiniJinja template file; the variable `tensorlake_image` is set to the generated Dockerfile
-        #[arg(short = 'T', long)]
-        template: Option<String>,
-
-        /// Push built images to the registry after building
-        #[arg(short, long)]
-        push: bool,
-
-        /// Environment variable to inject into the generated Dockerfile as an ENV directive (KEY=VALUE, repeatable)
-        #[arg(short = 'e', long = "build-env", value_name = "KEY=VALUE")]
-        build_envs: Vec<String>,
-    },
-
-    /// Manage Orchestrate applications
-    #[command(subcommand, name = "app", alias = "apps", alias = "orchestrate")]
-    App(AppCommands),
-
-    /// Manage cron schedules for applications
-    #[command(hide = true)]
-    #[command(subcommand)]
-    Cron(CronCommands),
-
-    /// Manage secrets
-    #[command(subcommand)]
-    Secrets(SecretsCommands),
-
     /// Manage shared drives with continuous autosave and permanent snapshots
     #[command(subcommand, name = "fs")]
     Fs(FsCommands),
 
-    /// Manage SSH public keys for sandbox SSH access
-    #[command(subcommand, name = "ssh-keys", alias = "ssh-key", hide = true)]
-    SshKeys(SshKeysCommands),
-
     /// Manage Artifact Storage Git repositories
     #[command(subcommand)]
     Git(GitCommands),
-
-    /// List applications
-    #[command(hide = true)]
-    #[command(name = "ls")]
-    Applications(ApplicationsArgs),
 
     /// Manage sandboxes
     #[command(subcommand)]
@@ -269,6 +210,8 @@ struct UsageArgs {
 enum UsageCommands {
     /// List usage and attributed cost per sandbox
     Sandboxes,
+    /// List billed storage and attributed cost per logical snapshot
+    Snapshots,
 }
 
 use std::path::PathBuf;
@@ -536,47 +479,6 @@ enum FsCommands {
         /// first to keep it
         #[arg(long)]
         discard: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum SecretsCommands {
-    /// List all secrets
-    Ls,
-    /// Set one or more secrets (KEY=VALUE)
-    Set {
-        /// Path to an env file containing KEY=VALUE entries
-        #[arg(long = "env-file", value_name = "PATH")]
-        env_file: Option<std::path::PathBuf>,
-        /// Secret key-value pairs (KEY=VALUE)
-        secrets: Vec<String>,
-    },
-    /// Remove one or more secrets
-    Rm {
-        /// Secret names to unset
-        #[arg(required = true)]
-        secret_names: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum SshKeysCommands {
-    /// List the SSH public keys registered to your account
-    Ls,
-    /// Register an SSH public key (path to a `.pub` file or the key body
-    /// itself). The fingerprint is computed server-side.
-    Add {
-        /// Friendly label, e.g. `laptop` or `ci-runner`
-        #[arg(short, long)]
-        name: String,
-        /// Path to an OpenSSH public key file or the literal key body
-        public_key: String,
-    },
-    /// Remove one or more SSH keys (by id or by unique name)
-    Rm {
-        /// Key ids (`ssh_key_…`) or unique names to remove
-        #[arg(required = true)]
-        keys: Vec<String>,
     },
 }
 
@@ -1006,151 +908,24 @@ enum GitOpCommands {
 
 #[derive(Parser)]
 struct SshArgs {
-    #[command(subcommand)]
-    command: Option<SshCommands>,
-
     /// Sandbox ID or name
-    sandbox_id: Option<String>,
+    sandbox_id: String,
 
     /// Shell to use
-    #[arg(short, long, default_value = "/bin/bash", requires = "sandbox_id")]
+    #[arg(short, long, default_value = "/bin/bash")]
     shell: String,
 
     /// Shell argument (repeatable)
-    #[arg(
-        long = "shell-arg",
-        allow_hyphen_values = true,
-        requires = "sandbox_id"
-    )]
+    #[arg(long = "shell-arg", allow_hyphen_values = true)]
     shell_args: Vec<String>,
 
     /// Working directory
-    #[arg(short, long, requires = "sandbox_id")]
+    #[arg(short, long)]
     workdir: Option<String>,
 
     /// Environment variable (KEY=VALUE)
-    #[arg(short, long, requires = "sandbox_id")]
+    #[arg(short, long)]
     env: Vec<String>,
-}
-
-#[derive(Subcommand)]
-enum SshCommands {
-    /// Manage native SSH public keys
-    #[command(subcommand)]
-    Keys(SshKeysCommands),
-}
-
-#[derive(Subcommand)]
-enum CronCommands {
-    /// Create a cron schedule for an application
-    Create {
-        /// Application name
-        application: String,
-
-        /// Cron expression (5-field, minimum 60-second interval, e.g. "0 * * * *")
-        #[arg(short, long)]
-        schedule: String,
-
-        /// Inline JSON to send as input on every invocation
-        #[arg(short = 'j', long, conflicts_with = "input_file")]
-        input_json: Option<String>,
-
-        /// Path to a file whose bytes are sent as input on every invocation
-        #[arg(short = 'f', long, conflicts_with = "input_json")]
-        input_file: Option<String>,
-    },
-
-    /// List cron schedules for an application
-    #[command(name = "ls")]
-    List {
-        /// Application name
-        application: String,
-    },
-
-    /// Delete a cron schedule
-    #[command(name = "rm")]
-    Delete {
-        /// Application name
-        application: String,
-
-        /// Schedule ID to delete
-        schedule_id: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum AppCommands {
-    /// Create a new Tensorlake application
-    New {
-        /// Application name
-        name: String,
-
-        /// Overwrite existing files
-        #[arg(short, long)]
-        force: bool,
-
-        /// Application language (python/py or typescript/ts)
-        #[arg(long, value_enum, default_value = "python")]
-        language: commands::new::Language,
-    },
-
-    /// Deploy applications to Tensorlake Cloud
-    Deploy {
-        /// Deployment arguments; TypeScript ESM applications are bundled directly by tl
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-
-    /// Invoke a deployed application
-    Invoke {
-        /// Application name
-        application: String,
-
-        /// JSON value to send as the application input
-        #[arg(short = 'j', long, value_name = "JSON", allow_hyphen_values = true)]
-        json: Option<String>,
-
-        /// Wait for the request to finish and print its output
-        #[arg(short = 'w', long)]
-        wait: bool,
-    },
-
-    /// Print the output of an application request
-    Output {
-        /// Request ID
-        request_id: String,
-
-        /// Wait for an in-progress request to finish
-        #[arg(short = 'w', long)]
-        wait: bool,
-    },
-
-    /// Manage cron schedules for applications
-    #[command(subcommand)]
-    Cron(CronCommands),
-
-    /// Show detailed information for an application
-    #[command(alias = "info")]
-    Describe {
-        /// Application name
-        application: String,
-    },
-
-    /// List applications
-    #[command(name = "ls")]
-    Applications(ApplicationsArgs),
-}
-
-#[derive(Parser)]
-struct ApplicationsArgs {
-    #[command(subcommand)]
-    command: Option<ApplicationsCommands>,
-}
-
-#[derive(Subcommand)]
-enum ApplicationsCommands {
-    /// List all applications
-    Ls,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1219,6 +994,10 @@ enum SbxCommands {
     Describe {
         /// Sandbox ID or name
         sandbox_id: String,
+
+        /// `--organization`/`--project`/`--namespace` from this run, set in `main`.
+        #[arg(skip)]
+        scope_args: Vec<String>,
     },
 
     /// Terminate one or more sandboxes
@@ -1238,6 +1017,10 @@ enum SbxCommands {
         /// with a hyphen, max 63 chars. Names that are exactly 21 lowercase alphanumeric
         /// characters are rejected (ambiguous with sandbox IDs).
         name: Option<String>,
+
+        /// Guest capability to enable. Repeat for each capability.
+        #[arg(long = "capability")]
+        capabilities: Vec<tensorlake::sandboxes::models::SandboxCapability>,
 
         /// Number of CPUs (default: 1.0 for new sandboxes, inherited for snapshot restores)
         #[arg(short, long)]
@@ -1300,21 +1083,8 @@ enum SbxCommands {
         #[arg(long, hide = true)]
         allow_unauthenticated_access: bool,
 
-        /// Block all outbound internet access, including DNS
-        #[arg(
-            short = 'N',
-            long,
-            conflicts_with_all = ["network_allow", "network_deny"]
-        )]
-        no_internet: bool,
-
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
-        #[arg(short = 'A', long = "network-allow", conflicts_with = "no_internet")]
-        network_allow: Vec<String>,
-
-        /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
-        #[arg(short = 'D', long = "network-deny", conflicts_with = "no_internet")]
-        network_deny: Vec<String>,
+        #[command(flatten)]
+        networking: Box<commands::sbx::network::CreateArgs>,
 
         /// Mount a registered file system at boot as
         /// `<name>[@<snapshot_id>]:<mount_path>[:<opts>]`, where `<opts>` is
@@ -1510,6 +1280,10 @@ enum SbxCommands {
     #[command(alias = "snapshot")]
     Checkpoint(SnapshotArgs),
 
+    /// Manage private sandbox networks
+    #[command(subcommand)]
+    Network(commands::sbx::network::Commands),
+
     /// Manage user-exposed sandbox ports
     #[command(subcommand)]
     Port(PortCommands),
@@ -1572,21 +1346,8 @@ enum SbxCommands {
         #[arg(long, hide = true)]
         allow_unauthenticated_access: bool,
 
-        /// Block all outbound internet access, including DNS
-        #[arg(
-            short = 'N',
-            long,
-            conflicts_with_all = ["network_allow", "network_deny"]
-        )]
-        no_internet: bool,
-
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
-        #[arg(short = 'A', long = "network-allow", conflicts_with = "no_internet")]
-        network_allow: Vec<String>,
-
-        /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
-        #[arg(short = 'D', long = "network-deny", conflicts_with = "no_internet")]
-        network_deny: Vec<String>,
+        #[command(flatten)]
+        networking: Box<commands::sbx::network::CreateArgs>,
     },
 
     /// Set or update the name of a sandbox
@@ -1605,7 +1366,7 @@ enum SbxCommands {
         clap::ArgGroup::new("sandbox_update")
             .required(true)
             .multiple(true)
-            .args(["no_internet", "network_allow", "network_deny", "clear_network", "cpus", "memory", "disk_mb"])
+            .args(["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network", "cpus", "memory", "disk_mb"])
     ), group(
         clap::ArgGroup::new("resize_resources")
             .multiple(true)
@@ -1616,15 +1377,15 @@ enum SbxCommands {
         sandbox_id: String,
 
         /// Whole CPU target (omitted leaves the allocation unchanged)
-        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         cpus: Option<f64>,
 
         /// Memory target in MiB (omitted leaves the allocation unchanged)
-        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(short, long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         memory: Option<i64>,
 
         /// Root disk target in MiB; can only grow
-        #[arg(long = "disk_mb", conflicts_with_all = ["no_internet", "network_allow", "network_deny", "clear_network"])]
+        #[arg(long = "disk_mb", conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in", "clear_network"])]
         disk_mb: Option<u64>,
 
         /// Return on resize admission instead of waiting for completion
@@ -1648,10 +1409,10 @@ enum SbxCommands {
         )]
         no_internet: bool,
 
-        /// Allow outbound traffic only to this IP, CIDR, or hostname, plus resolver-scoped DNS (can be repeated)
+        /// Allow this destination. Listing internet destinations restricts internet access (repeatable)
         #[arg(
             short = 'A',
-            long = "network-allow",
+            long = "network-allow", visible_alias = "allow-out",
             conflicts_with_all = ["no_internet", "clear_network"]
         )]
         network_allow: Vec<String>,
@@ -1659,18 +1420,63 @@ enum SbxCommands {
         /// Deny outbound traffic to this IP, CIDR, or hostname (can be repeated)
         #[arg(
             short = 'D',
-            long = "network-deny",
+            long = "network-deny", visible_alias = "deny-out",
             conflicts_with_all = ["no_internet", "clear_network"]
         )]
         network_deny: Vec<String>,
 
+        /// Allow inbound connections from this peer IPv4 address or range (repeatable)
+        #[arg(long)]
+        allow_in: Vec<String>,
+
+        /// Block inbound connections from this IPv4 address or range (repeatable)
+        #[arg(long)]
+        deny_in: Vec<String>,
+
         /// Remove the network policy and restore unrestricted outbound access
-        #[arg(long, conflicts_with_all = ["no_internet", "network_allow", "network_deny"])]
+        #[arg(long, conflicts_with_all = ["no_internet", "network_allow", "network_deny", "allow_in", "deny_in"])]
         clear_network: bool,
     },
 
-    /// Interactive shell in a sandbox, or manage native SSH keys
+    /// Interactive shell in a sandbox
     Ssh(SshArgs),
+
+    /// Print an OpenSSH config block that connects to a sandbox with short-lived certificates
+    #[command(name = "ssh-config")]
+    SshConfig {
+        /// Sandbox ID or name
+        sandbox_id: String,
+
+        /// Host alias for the block (default: tl-<name or id>)
+        #[arg(long)]
+        alias: Option<String>,
+
+        /// Private key to certify, without `.pub` (default: ~/.config/tensorlake/ssh/id_ed25519)
+        #[arg(long)]
+        identity: Option<PathBuf>,
+
+        /// `--organization`/`--project`/`--namespace` from this run, set in `main`.
+        #[arg(skip)]
+        scope_args: Vec<String>,
+    },
+
+    /// Write a fresh SSH certificate and host key for a sandbox (run by ssh)
+    #[command(name = "ssh-cert", hide = true)]
+    SshCert {
+        /// Sandbox ID
+        sandbox_id: String,
+
+        /// Private key to certify (default: ~/.config/tensorlake/ssh/id_ed25519)
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+
+    /// Relay stdin and stdout to a sandbox's SSH port (run by ssh as ProxyCommand)
+    #[command(name = "ssh-proxy", hide = true)]
+    SshProxy {
+        /// Sandbox ID
+        sandbox_id: String,
+    },
 
     /// Manage PTY sessions for a sandbox
     #[command(subcommand)]
@@ -2189,10 +1995,14 @@ enum PortCommands {
         sandbox_id: String,
     },
 
-    /// Expose one or more ports and enable unauthenticated access
+    /// Expose ports publicly, or use --require-auth to require credentials on all ports
     Expose {
         /// Sandbox ID or name
         sandbox_id: String,
+
+        /// Require Tensorlake credentials on all exposed ports
+        #[arg(long)]
+        require_auth: bool,
 
         /// Ports to expose
         #[arg(required = true, value_parser = parse_user_port)]
@@ -2277,6 +2087,12 @@ async fn main() {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    #[cfg(bundled_notices)]
+    if cli.third_party_notices {
+        print!("{}", include_str!("../notices/THIRD_PARTY_NOTICES.txt"));
+        return;
+    }
+
     let command = match cli.command {
         Some(command) => command,
         None => {
@@ -2285,14 +2101,12 @@ async fn main() {
         }
     };
 
-    // Capture before auth, application loading, or any other asynchronous work.
+    // Capture before auth or any other asynchronous work.
     let docker_config_json = if matches!(
         &command,
-        Commands::Deploy { .. }
-            | Commands::App(AppCommands::Deploy { .. })
-            | Commands::Sbx(SbxCommands::Image(
-                ImageCommands::Create { .. } | ImageCommands::Import { .. }
-            ))
+        Commands::Sbx(SbxCommands::Image(
+            ImageCommands::Create { .. } | ImageCommands::Import { .. }
+        ))
     ) {
         match tensorlake::docker_config::load_docker_config_json() {
             Ok(contents) => Some(contents),
@@ -2363,6 +2177,54 @@ async fn main() {
         ctx.set_docker_config_json(contents);
     }
 
+    // Exchange external OIDC credentials for a short-lived `tl_wt_*` workload
+    // token when no explicit API key or PAT was provided. Only an explicit OIDC
+    // token source (`--oidc-token` / `--oidc-token-file` / `TENSORLAKE_OIDC_TOKEN*`)
+    // overrides a saved `tl login` PAT context; a standalone policy selector
+    // (`--oidc-policy-id` / `TENSORLAKE_OIDC_POLICY_ID`) only activates OIDC
+    // when no saved context exists and an ambient OIDC token source is present.
+    let explicit_oidc_token_source = cli.oidc_token.is_some() || cli.oidc_token_file.is_some();
+    if runs_in_context(&command)
+        && ctx.api_key.is_none()
+        && cli.personal_access_token.is_none()
+        && (explicit_oidc_token_source || !ctx.has_authentication())
+    {
+        let oidc_cfg = if explicit_oidc_token_source {
+            Some(tensorlake::OidcAuthConfig {
+                oidc_token: cli.oidc_token.clone(),
+                oidc_token_file: cli.oidc_token_file.clone(),
+                project_id: cli.project.clone().or_else(|| ctx.project_id.clone()),
+                policy_id: cli.oidc_policy_id.clone(),
+                audience: cli.oidc_audience.clone(),
+                api_url: Some(ctx.api_url.clone()),
+            })
+        } else {
+            let fallback_project = cli.project.as_deref().or(ctx.project_id.as_deref());
+            tensorlake::OidcAuthConfig::from_env_with_defaults(
+                fallback_project,
+                cli.oidc_policy_id.as_deref(),
+                cli.oidc_audience.as_deref(),
+            )
+            .map(|mut cfg| {
+                cfg.api_url = Some(ctx.api_url.clone());
+                cfg
+            })
+        };
+
+        if let Some(oidc_cfg) = oidc_cfg {
+            match tensorlake::resolve_workload_token(&ctx.api_url, &oidc_cfg).await {
+                Ok(exchanged) => ctx.apply_oidc_exchange(exchanged),
+                Err(e) => {
+                    eprintln!(
+                        "Error: OIDC authentication failed: {}",
+                        output::terminal::message(&e.to_string())
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     // The context named by `--context` or `TENSORLAKE_CONTEXT`, saved or not. `tl login`
     // saves into it, so a login made to repair a missing context lands under its name. An
     // empty `TENSORLAKE_CONTEXT` names nothing, as in the resolver.
@@ -2371,6 +2233,19 @@ async fn main() {
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty());
+    // `ssh-config` and `describe` print commands that ssh runs later; they carry the scope flags and
+    // environment variables of this run.
+    let mut command = command;
+    if let Commands::Sbx(
+        SbxCommands::SshConfig { scope_args, .. } | SbxCommands::Describe { scope_args, .. },
+    ) = &mut command
+    {
+        *scope_args = commands::sbx::ssh_cert::scope_args(
+            cli.organization.as_deref(),
+            cli.project.as_deref(),
+            cli.namespace.as_deref(),
+        );
+    }
     let result = run_command(&mut ctx, command, named_context).await;
 
     if let Err(e) = result {
@@ -2409,7 +2284,7 @@ async fn main() {
 ///
 /// Two kinds of command do not. The recovery commands (`tl login`, `tl logout --all`,
 /// `tl context`) put the saved contexts right, so a stale name must not block them. The local
-/// commands (`tl new`, `tl build-images`, `tl fs setup`, `tl fs doctor`, ...) use no token and
+/// commands (`tl fs setup`, `tl fs doctor`, ...) use no token and
 /// no project, so a stale `TENSORLAKE_CONTEXT` or an exported `TENSORLAKE_PROJECT_ID` left in
 /// the shell must not stop them either.
 fn runs_in_context(command: &Commands) -> bool {
@@ -2419,8 +2294,6 @@ fn runs_in_context(command: &Commands) -> bool {
             | Commands::Login { .. }
             | Commands::Logout { all: true }
             | Commands::Context(_)
-            | Commands::New { .. }
-            | Commands::BuildImages { .. }
             | Commands::Fs(
                 FsCommands::Setup { .. }
                     | FsCommands::KernelRefresh { .. }
@@ -2483,55 +2356,7 @@ async fn run_command(
             directory,
             no_confirm,
         } => commands::init::run(ctx, directory.as_deref(), no_confirm).await,
-        Commands::New {
-            name,
-            force,
-            language,
-        } => commands::new::run(&name, force, language),
-        Commands::Deploy { args } => run_deploy_command(ctx, &args).await,
-        Commands::BuildImages {
-            application_file_path,
-            repository,
-            tag,
-            image_name,
-            stage,
-            template,
-            push,
-            build_envs,
-        } => {
-            commands::build_images::run(commands::build_images::BuildImageArgs {
-                application_file_path: &application_file_path,
-                repository: repository.as_deref(),
-                tag: tag.as_deref(),
-                image_name: image_name.as_deref(),
-                stage: &stage,
-                template: template.as_deref(),
-                push,
-                build_envs: &build_envs,
-            })
-            .await
-        }
-        Commands::App(subcmd) => run_app_command(ctx, subcmd).await,
-        Commands::Cron(subcmd) => run_cron_command(ctx, subcmd).await,
-        Commands::Secrets(subcmd) => {
-            ensure_auth_for_api_key_scoped_project(ctx).await?;
-            match subcmd {
-                SecretsCommands::Ls => commands::secrets::list(ctx).await,
-                SecretsCommands::Set { env_file, secrets } => {
-                    commands::secrets::set(ctx, env_file.as_deref(), &secrets).await
-                }
-                SecretsCommands::Rm { secret_names } => {
-                    commands::secrets::unset(ctx, &secret_names).await
-                }
-            }
-        }
         Commands::Fs(subcmd) => run_fs_command(ctx, subcmd).await,
-        Commands::SshKeys(subcmd) => {
-            // SSH keys live on the user, not on a project — only auth (PAT or
-            // logged-in session) is required, no org/project context.
-            ensure_auth(ctx).await?;
-            run_ssh_keys_command(ctx, subcmd).await
-        }
         Commands::Git(subcmd) => {
             if matches!(
                 subcmd,
@@ -2556,7 +2381,6 @@ async fn run_command(
             }
             run_git_command(ctx, subcmd).await
         }
-        Commands::Applications(app_args) => run_applications_command(ctx, app_args).await,
         Commands::Usage(args) => {
             // Usage is organization-scoped: no project is needed. An API key
             // names its organization through introspection.
@@ -2572,17 +2396,23 @@ async fn run_command(
                 Some(UsageCommands::Sandboxes) => {
                     commands::usage::sandboxes(ctx, window, json).await
                 }
+                Some(UsageCommands::Snapshots) => {
+                    commands::usage::snapshots(ctx, window, json).await
+                }
             }
         }
         Commands::Sbx(subcmd) => match subcmd {
-            SbxCommands::Ssh(ssh_args)
-                if matches!(ssh_args.command, Some(SshCommands::Keys(_))) =>
-            {
-                ensure_auth(ctx).await?;
-                match ssh_args.command {
-                    Some(SshCommands::Keys(keys_cmd)) => run_ssh_keys_command(ctx, keys_cmd).await,
-                    None => unreachable!(),
-                }
+            // ssh runs these two: stdin carries the SSH stream or nothing, so they never prompt.
+            SbxCommands::SshCert {
+                sandbox_id,
+                identity,
+            } => {
+                commands::sbx::ssh_cert::ensure_auth_without_prompts(ctx).await?;
+                commands::sbx::ssh_cert::certificate(ctx, &sandbox_id, identity.as_deref()).await
+            }
+            SbxCommands::SshProxy { sandbox_id } => {
+                commands::sbx::ssh_cert::ensure_auth_without_prompts(ctx).await?;
+                commands::sbx::ssh_cert::proxy(ctx, &sandbox_id).await
             }
             other => {
                 if matches!(&other, SbxCommands::Image(_)) {
@@ -2600,13 +2430,15 @@ async fn run_command(
                     } => {
                         commands::sbx::ls::run(ctx, running, suspended, all, quiet, archived).await
                     }
-                    SbxCommands::Describe { sandbox_id } => {
-                        commands::sbx::describe::run(ctx, &sandbox_id).await
-                    }
+                    SbxCommands::Describe {
+                        sandbox_id,
+                        scope_args,
+                    } => commands::sbx::describe::run(ctx, &sandbox_id, &scope_args).await,
                     SbxCommands::Terminate { sandbox_ids } => {
                         commands::sbx::terminate::run(ctx, &sandbox_ids).await
                     }
                     SbxCommands::Create {
+                        capabilities,
                         name,
                         cpus,
                         memory,
@@ -2622,9 +2454,7 @@ async fn run_command(
                         max_pending_secs,
                         ports,
                         allow_unauthenticated_access,
-                        no_internet,
-                        network_allow,
-                        network_deny,
+                        networking,
                         file_systems,
                     } => {
                         let disk_mb = if let Some(value) = disk_mb {
@@ -2641,6 +2471,7 @@ async fn run_command(
                         commands::sbx::create::run(
                             ctx,
                             commands::sbx::create::CreateArgs {
+                                capabilities: &capabilities,
                                 name: name.as_deref(),
                                 cpus,
                                 memory,
@@ -2654,9 +2485,7 @@ async fn run_command(
                                 queue,
                                 ports: &ports,
                                 allow_unauthenticated_access,
-                                no_internet,
-                                network_allow: &network_allow,
-                                network_deny: &network_deny,
+                                networking: *networking,
                                 file_systems: &file_systems,
                                 max_pending_secs,
                             },
@@ -2677,6 +2506,8 @@ async fn run_command(
                         no_internet,
                         network_allow,
                         network_deny,
+                        allow_in,
+                        deny_in,
                         clear_network,
                     } => {
                         commands::sbx::update::run(
@@ -2687,6 +2518,8 @@ async fn run_command(
                                 no_internet,
                                 network_allow: &network_allow,
                                 network_deny: &network_deny,
+                                allow_in: &allow_in,
+                                deny_in: &deny_in,
                             },
                             commands::sbx::update::UpdateResourceArgs {
                                 cpus,
@@ -2842,12 +2675,18 @@ async fn run_command(
                             .await
                         }
                     },
+                    SbxCommands::Network(cmd) => commands::sbx::network::run(ctx, cmd).await,
                     SbxCommands::Port(port_cmd) => match port_cmd {
                         PortCommands::Ls { sandbox_id } => {
                             commands::sbx::port::list(ctx, &sandbox_id).await
                         }
-                        PortCommands::Expose { sandbox_id, ports } => {
-                            commands::sbx::port::expose(ctx, &sandbox_id, &ports).await
+                        PortCommands::Expose {
+                            sandbox_id,
+                            ports,
+                            require_auth,
+                        } => {
+                            commands::sbx::port::expose(ctx, &sandbox_id, &ports, require_auth)
+                                .await
                         }
                         PortCommands::Rm { sandbox_id, ports } => {
                             commands::sbx::port::remove(ctx, &sandbox_id, &ports).await
@@ -2868,9 +2707,7 @@ async fn run_command(
                         keep,
                         ports,
                         allow_unauthenticated_access,
-                        no_internet,
-                        network_allow,
-                        network_deny,
+                        networking,
                     } => {
                         commands::sbx::run::run(
                             ctx,
@@ -2888,27 +2725,38 @@ async fn run_command(
                             keep,
                             &ports,
                             allow_unauthenticated_access,
-                            no_internet,
-                            &network_allow,
-                            &network_deny,
+                            *networking,
                         )
                         .await
                     }
                     SbxCommands::Ssh(ssh_args) => {
-                        let sandbox_id = ssh_args.sandbox_id.ok_or_else(|| {
-                            CliError::usage(
-                                "ssh requires a sandbox ID or name, or the 'keys' subcommand",
-                            )
-                        })?;
                         commands::sbx::ssh::run(
                             ctx,
-                            &sandbox_id,
+                            &ssh_args.sandbox_id,
                             &ssh_args.shell,
                             &ssh_args.shell_args,
                             ssh_args.workdir.as_deref(),
                             &ssh_args.env,
                         )
                         .await
+                    }
+                    SbxCommands::SshConfig {
+                        sandbox_id,
+                        alias,
+                        identity,
+                        scope_args,
+                    } => {
+                        commands::sbx::ssh_cert::config(
+                            ctx,
+                            &sandbox_id,
+                            alias.as_deref(),
+                            identity.as_deref(),
+                            &scope_args,
+                        )
+                        .await
+                    }
+                    SbxCommands::SshCert { .. } | SbxCommands::SshProxy { .. } => {
+                        unreachable!()
                     }
                     SbxCommands::Pty(pty_cmd) => match pty_cmd {
                         PtyCommands::Ls {
@@ -3126,81 +2974,6 @@ async fn run_command(
                 }
             }
         },
-    }
-}
-
-async fn run_app_command(ctx: &mut CliContext, subcmd: AppCommands) -> error::Result<()> {
-    match subcmd {
-        AppCommands::New {
-            name,
-            force,
-            language,
-        } => commands::new::run(&name, force, language),
-        AppCommands::Deploy { args } => run_deploy_command(ctx, &args).await,
-        AppCommands::Invoke {
-            application,
-            json,
-            wait,
-        } => {
-            ensure_auth_and_project(ctx).await?;
-            commands::applications::invoke(ctx, &application, json.as_deref(), wait).await
-        }
-        AppCommands::Output { request_id, wait } => {
-            ensure_auth_and_project(ctx).await?;
-            commands::applications::output(ctx, &request_id, wait).await
-        }
-        AppCommands::Cron(subcmd) => run_cron_command(ctx, subcmd).await,
-        AppCommands::Describe { application } => {
-            ensure_auth_and_project(ctx).await?;
-            commands::applications::describe(ctx, &application).await
-        }
-        AppCommands::Applications(app_args) => run_applications_command(ctx, app_args).await,
-    }
-}
-
-async fn run_deploy_command(ctx: &mut CliContext, args: &[String]) -> error::Result<()> {
-    let onprem = std::env::var("TENSORLAKE_ONPREM")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    if !onprem {
-        ensure_auth_and_project(ctx).await?;
-    }
-    commands::deploy::run(ctx, args).await
-}
-
-async fn run_cron_command(ctx: &mut CliContext, subcmd: CronCommands) -> error::Result<()> {
-    ensure_auth_and_project(ctx).await?;
-    match subcmd {
-        CronCommands::Create {
-            application,
-            schedule,
-            input_json,
-            input_file,
-        } => {
-            commands::cron::create(
-                ctx,
-                &application,
-                &schedule,
-                input_json.as_deref(),
-                input_file.as_deref(),
-            )
-            .await
-        }
-        CronCommands::List { application } => commands::cron::list(ctx, &application).await,
-        CronCommands::Delete {
-            application,
-            schedule_id,
-        } => commands::cron::delete(ctx, &application, &schedule_id).await,
-    }
-}
-
-async fn run_applications_command(
-    ctx: &mut CliContext,
-    app_args: ApplicationsArgs,
-) -> error::Result<()> {
-    ensure_auth_and_project(ctx).await?;
-    match app_args.command {
-        Some(ApplicationsCommands::Ls) | None => commands::applications::ls(ctx).await,
     }
 }
 
@@ -3632,16 +3405,6 @@ async fn run_git_mount_command(_ctx: &mut CliContext, _subcmd: GitCommands) -> e
     ))
 }
 
-async fn run_ssh_keys_command(ctx: &CliContext, subcmd: SshKeysCommands) -> error::Result<()> {
-    match subcmd {
-        SshKeysCommands::Ls => commands::ssh_keys::list(ctx).await,
-        SshKeysCommands::Add { name, public_key } => {
-            commands::ssh_keys::add(ctx, &name, &public_key).await
-        }
-        SshKeysCommands::Rm { keys } => commands::ssh_keys::remove(ctx, &keys).await,
-    }
-}
-
 async fn run_git_command(ctx: &CliContext, subcmd: GitCommands) -> error::Result<()> {
     match subcmd {
         GitCommands::Mount { .. }
@@ -3887,16 +3650,6 @@ mod tests {
     }
 
     #[test]
-    fn build_images_command_is_hidden_from_help() {
-        let mut help = Vec::new();
-        Cli::command().write_long_help(&mut help).unwrap();
-        let help = String::from_utf8(help).unwrap();
-
-        assert!(!help.contains("build-images"));
-        assert!(Cli::try_parse_from(["tl", "build-images", "app.py"]).is_ok());
-    }
-
-    #[test]
     fn missing_subcommand_error_omits_hidden_commands_and_aliases() {
         assert!(Cli::try_parse_from(["tl"]).is_ok());
 
@@ -3910,112 +3663,6 @@ mod tests {
         assert!(!error.contains("cron"));
         assert!(!error.contains("ssh-key"));
         assert!(!error.contains("orchestrate"));
-    }
-
-    #[test]
-    fn orchestrate_commands_are_grouped_under_app() {
-        match parse_command(["tl", "app", "new", "hello_world"]) {
-            Commands::App(AppCommands::New {
-                name,
-                force,
-                language,
-            }) => {
-                assert_eq!(name, "hello_world");
-                assert!(!force);
-                assert_eq!(language, commands::new::Language::Python);
-            }
-            _ => panic!("expected app new command"),
-        }
-
-        for value in ["py", "python"] {
-            match parse_command(["tl", "app", "new", "hello_world", "--language", value]) {
-                Commands::App(AppCommands::New { language, .. }) => {
-                    assert_eq!(language, commands::new::Language::Python);
-                }
-                _ => panic!("expected Python app new command"),
-            }
-        }
-        for value in ["ts", "typescript"] {
-            match parse_command(["tl", "app", "new", "hello_world", "--language", value]) {
-                Commands::App(AppCommands::New { language, .. }) => {
-                    assert_eq!(language, commands::new::Language::Typescript);
-                }
-                _ => panic!("expected TypeScript app new command"),
-            }
-        }
-        match parse_command(["tl", "app", "deploy", "hello_world.py"]) {
-            Commands::App(AppCommands::Deploy { args }) => {
-                assert_eq!(args, vec!["hello_world.py"]);
-            }
-            _ => panic!("expected app deploy command"),
-        }
-        match parse_command([
-            "tl",
-            "app",
-            "invoke",
-            "hello_world",
-            "--json",
-            r#"{"name":"Tensorlake"}"#,
-            "--wait",
-        ]) {
-            Commands::App(AppCommands::Invoke {
-                application,
-                json,
-                wait,
-            }) => {
-                assert_eq!(application, "hello_world");
-                assert_eq!(json.as_deref(), Some(r#"{"name":"Tensorlake"}"#));
-                assert!(wait);
-            }
-            _ => panic!("expected app invoke command"),
-        }
-        match parse_command(["tl", "app", "invoke", "hello_world"]) {
-            Commands::App(AppCommands::Invoke {
-                application,
-                json,
-                wait,
-            }) => {
-                assert_eq!(application, "hello_world");
-                assert_eq!(json, None);
-                assert!(!wait);
-            }
-            _ => panic!("expected app invoke command without JSON"),
-        }
-        match parse_command(["tl", "app", "output", "request-123", "-w"]) {
-            Commands::App(AppCommands::Output { request_id, wait }) => {
-                assert_eq!(request_id, "request-123");
-                assert!(wait);
-            }
-            _ => panic!("expected app output command"),
-        }
-        match parse_command(["tl", "app", "cron", "ls", "hello_world"]) {
-            Commands::App(AppCommands::Cron(CronCommands::List { application })) => {
-                assert_eq!(application, "hello_world");
-            }
-            _ => panic!("expected app cron ls command"),
-        }
-        match parse_command(["tl", "app", "ls"]) {
-            Commands::App(AppCommands::Applications(ApplicationsArgs { command: None })) => {}
-            _ => panic!("expected app ls command"),
-        }
-        match parse_command(["tl", "app", "describe", "hello_world"]) {
-            Commands::App(AppCommands::Describe { application }) => {
-                assert_eq!(application, "hello_world");
-            }
-            _ => panic!("expected app describe command"),
-        }
-        match parse_command(["tl", "app", "info", "hello_world"]) {
-            Commands::App(AppCommands::Describe { application }) => {
-                assert_eq!(application, "hello_world");
-            }
-            _ => panic!("expected app info alias"),
-        }
-    }
-
-    #[test]
-    fn app_aliases_parse() {
-        assert!(Cli::try_parse_from(["tl", "apps", "ls"]).is_ok());
-        assert!(Cli::try_parse_from(["tl", "orchestrate", "ls"]).is_ok());
     }
 
     #[test]
@@ -4744,22 +4391,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_orchestrate_commands_are_hidden_but_still_parse() {
-        let mut help = Vec::new();
-        Cli::command().write_long_help(&mut help).unwrap();
-        let help = String::from_utf8(help).unwrap();
-
-        assert!(!help.contains(" new "));
-        assert!(!help.contains(" deploy "));
-        assert!(!help.contains(" cron "));
-        assert!(!help.contains(" parse "));
-        assert!(!help.contains(" ls "));
-
-        assert!(Cli::try_parse_from(["tl", "new", "hello_world"]).is_ok());
-        assert!(Cli::try_parse_from(["tl", "deploy", "hello_world.py"]).is_ok());
-        assert!(Cli::try_parse_from(["tl", "cron", "ls", "hello_world"]).is_ok());
-        assert!(Cli::try_parse_from(["tl", "parse", "document.pdf"]).is_err());
-        assert!(Cli::try_parse_from(["tl", "ls"]).is_ok());
+    fn application_and_secret_commands_are_removed() {
+        for args in [
+            &["tl", "app", "ls"][..],
+            &["tl", "apps", "ls"],
+            &["tl", "orchestrate", "ls"],
+            &["tl", "new", "hello_world"],
+            &["tl", "deploy", "hello_world.py"],
+            &["tl", "build-images", "app.py"],
+            &["tl", "cron", "ls", "hello_world"],
+            &["tl", "ls"],
+            &["tl", "secrets", "ls"],
+            &["tl", "parse", "document.pdf"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "{args:?} should not parse"
+            );
+        }
     }
 
     #[test]
@@ -5413,6 +5062,64 @@ mod tests {
     }
 
     #[test]
+    fn sbx_membership_and_ingress_flags() {
+        let cmd = parse_command([
+            "tl",
+            "sbx",
+            "create",
+            "server",
+            "--network",
+            "build-net",
+            "--address",
+            "10.42.0.10",
+            "--allow-in",
+            "100.64.0.18",
+            "--no-internet",
+        ]);
+        let Commands::Sbx(SbxCommands::Create { networking, .. }) = cmd else {
+            panic!("expected create")
+        };
+        let request: tensorlake::sandboxes::models::CreateSandboxRequest = serde_json::from_value(
+            networking
+                .apply(serde_json::Value::Object(Default::default()))
+                .unwrap(),
+        )
+        .unwrap();
+        let membership = request.network_membership.unwrap();
+        assert_eq!(membership.network, "build-net");
+        assert_eq!(membership.address.as_deref(), Some("10.42.0.10"));
+        let policy = request.network.unwrap();
+        assert_eq!(policy.allow_in, ["100.64.0.18"]);
+        assert!(!policy.allow_internet_access);
+        assert!(Cli::try_parse_from(["tl", "sbx", "create", "--address", "10.42.0.10"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "tl",
+                "sbx",
+                "update",
+                "server",
+                "--deny-in",
+                "10.42.0.1",
+                "--clear-network"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "tl",
+                "sbx",
+                "update",
+                "server",
+                "--deny-in",
+                "10.42.0.1",
+                "--cpus",
+                "2"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn sbx_update_requires_a_network_change() {
         assert!(Cli::try_parse_from(["tl", "sbx", "update", "sbx-123"]).is_err());
     }
@@ -5833,15 +5540,13 @@ mod tests {
             "TERM=screen-256color",
         ]) {
             Commands::Sbx(SbxCommands::Ssh(SshArgs {
-                command,
                 sandbox_id,
                 shell,
                 shell_args,
                 workdir,
                 env,
             })) => {
-                assert!(command.is_none());
-                assert_eq!(sandbox_id.as_deref(), Some("sbx-123"));
+                assert_eq!(sandbox_id, "sbx-123");
                 assert_eq!(shell, "/bin/zsh");
                 assert_eq!(shell_args, vec!["-l", "-c"]);
                 assert_eq!(workdir, Some("/tmp/work".to_string()));
@@ -5852,14 +5557,41 @@ mod tests {
     }
 
     #[test]
-    fn sbx_ssh_keys_ls_parses() {
-        match parse_command(["tl", "sbx", "ssh", "keys", "ls"]) {
-            Commands::Sbx(SbxCommands::Ssh(SshArgs {
-                command: Some(SshCommands::Keys(SshKeysCommands::Ls)),
-                sandbox_id: None,
+    fn sbx_ssh_certificate_commands_parse() {
+        match parse_command([
+            "tl",
+            "sbx",
+            "ssh-config",
+            "sbx-123",
+            "--alias",
+            "box",
+            "--identity",
+            "/tmp/key",
+        ]) {
+            Commands::Sbx(SbxCommands::SshConfig {
+                sandbox_id,
+                alias,
+                identity,
                 ..
-            })) => {}
-            _ => panic!("expected sbx ssh keys ls command"),
+            }) => {
+                assert_eq!(sandbox_id, "sbx-123");
+                assert_eq!(alias.as_deref(), Some("box"));
+                assert_eq!(identity, Some(PathBuf::from("/tmp/key")));
+            }
+            _ => panic!("expected sbx ssh-config command"),
+        }
+        match parse_command(["tl", "sbx", "ssh-cert", "sbx-123"]) {
+            Commands::Sbx(SbxCommands::SshCert {
+                sandbox_id,
+                identity: None,
+            }) => assert_eq!(sandbox_id, "sbx-123"),
+            _ => panic!("expected sbx ssh-cert command"),
+        }
+        match parse_command(["tl", "sbx", "ssh-proxy", "sbx-123"]) {
+            Commands::Sbx(SbxCommands::SshProxy { sandbox_id }) => {
+                assert_eq!(sandbox_id, "sbx-123")
+            }
+            _ => panic!("expected sbx ssh-proxy command"),
         }
     }
 

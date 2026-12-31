@@ -1,6 +1,6 @@
 {
   "name": "@tensorlakeai/native-linux-arm64-musl",
-  "version": "0.5.165",
+  "version": "0.6.6",
   "description": "Tensorlake native Node.js binding for Linux arm64 (musl)",
   "repository": {
     "type": "git",
@@ -11,7 +11,8 @@
   "preferUnplugged": true,
   "main": "tensorlake-node.node",
   "files": [
-    "tensorlake-node.node"
+    "tensorlake-node.node",
+    "THIRD_PARTY_NOTICES.txt"
   ],
   "engines": {
     "node": ">=22.0.0"

@@ -277,6 +277,59 @@ impl CreateSandboxResources {
     }
 }
 
+/// Leave either field unset to let the server choose it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreateNetworkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cidr: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub id: String,
+    pub namespace: String,
+    pub cidr: String,
+    pub vni: u32,
+    pub members: u32,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ListNetworksResponse {
+    pub networks: Vec<NetworkInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkMember {
+    pub sandbox_id: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkDetails {
+    #[serde(flatten)]
+    pub network: NetworkInfo,
+    pub members_list: Vec<NetworkMember>,
+}
+
+/// Join a network at creation. Omit the address for automatic assignment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkMembership {
+    pub network: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// Assigned private address and range reported by Get Sandbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkAttachment {
+    pub network: String,
+    pub address: String,
+    pub cidr: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkConfig {
     #[serde(default = "default_allow_internet_access")]
@@ -285,6 +338,11 @@ pub struct NetworkConfig {
     pub allow_out: Vec<String>,
     #[serde(default)]
     pub deny_out: Vec<String>,
+    /// Peer source IPv4 addresses or ranges. Older servers reject unknown fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_in: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_in: Vec<String>,
 }
 
 fn default_allow_internet_access() -> bool {
@@ -332,8 +390,32 @@ pub struct FileSystemMount {
     pub owner: Option<String>,
 }
 
+/// A guest capability selected when a sandbox is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxCapability {
+    NestedVirt,
+    /// A capability this SDK version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::str::FromStr for SandboxCapability {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "nested-virt" => Ok(Self::NestedVirt),
+            _ => Err("supported sandbox capability: nested-virt"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxRequest {
+    /// Omit the field when unset to select the server's create default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake a suspended sandbox. False requires a name.
     /// Omitted on create defaults to true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,6 +432,8 @@ pub struct CreateSandboxRequest {
     pub entrypoint: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_membership: Option<NetworkMembership>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     /// Whether exposed user ports are reachable without authentication.
@@ -444,7 +528,7 @@ pub struct UpdateSandboxRequest {
     pub allow_unauthenticated_access: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exposed_ports: Option<Vec<u16>>,
-    /// Tri-state update of the running sandbox's egress network policy: omitted
+    /// Tri-state update of the running sandbox's firewall policy: omitted
     /// leaves it unchanged, `null` clears it to unrestricted egress, an object
     /// replaces the whole policy. The dataplane re-renders the live VM's
     /// firewall in one atomic swap with no enforcement gap.
@@ -473,6 +557,7 @@ pub struct SandboxPoolRequest {
 /// A pool creation request with an optional container network policy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSandboxPoolRequest {
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub pool: SandboxPoolRequest,
     pub network: Option<NetworkConfig>,
 }
@@ -494,6 +579,8 @@ impl Serialize for CreateSandboxPoolRequest {
             resources: &'a CreateSandboxResources,
             timeout_secs: i64,
             #[serde(skip_serializing_if = "Option::is_none")]
+            capabilities: Option<&'a [SandboxCapability]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             entrypoint: Option<&'a Vec<String>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             max_containers: Option<i64>,
@@ -507,6 +594,7 @@ impl Serialize for CreateSandboxPoolRequest {
             image: self.pool.image.as_deref(),
             resources: &self.pool.resources,
             timeout_secs: self.pool.timeout_secs,
+            capabilities: self.capabilities.as_deref(),
             entrypoint: self.pool.entrypoint.as_ref(),
             max_containers: self.pool.max_containers,
             warm_containers: self.pool.warm_containers,
@@ -527,6 +615,7 @@ impl<'de> Deserialize<'de> for CreateSandboxPoolRequest {
             resources: CreateSandboxResources,
             #[serde(default)]
             timeout_secs: i64,
+            capabilities: Option<Vec<SandboxCapability>>,
             entrypoint: Option<Vec<String>>,
             max_containers: Option<i64>,
             warm_containers: Option<i64>,
@@ -544,6 +633,7 @@ impl<'de> Deserialize<'de> for CreateSandboxPoolRequest {
                 warm_containers: wire.warm_containers,
             },
             network: wire.network,
+            capabilities: wire.capabilities,
         })
     }
 }
@@ -678,6 +768,8 @@ impl<'de> Deserialize<'de> for UpdateSandboxPoolRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateSandboxResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,6 +807,8 @@ fn default_pending_state() -> String {
 /// `state` and the routing fields are kept when present.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxAccepted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     pub sandbox_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -744,6 +838,8 @@ fn default_auto_resume() -> bool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     /// Whether proxy traffic may wake this sandbox. Older servers default to true.
     #[serde(default = "default_auto_resume")]
     pub auto_resume: bool,
@@ -765,7 +861,11 @@ pub struct SandboxInfo {
     pub timeout_secs: Option<i64>,
     #[serde(default)]
     pub entrypoint: Option<Vec<String>>,
-    /// Egress network policy currently applied to the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkAttachment>,
+    /// Last accepted ingress and egress rules.
     #[serde(default)]
     pub network_policy: Option<NetworkConfig>,
     #[serde(default)]
@@ -864,6 +964,8 @@ pub struct PoolContainerInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPoolInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "pool_id")]
     pub pool_id: String,
     pub namespace: String,
@@ -913,6 +1015,8 @@ pub struct CreateSnapshotResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<SandboxCapability>>,
     #[serde(alias = "id", alias = "snapshot_id")]
     pub snapshot_id: String,
     pub namespace: String,
@@ -1249,6 +1353,8 @@ mod tests {
                 allow_internet_access: false,
                 allow_out: vec![],
                 deny_out: vec![],
+                allow_in: vec![],
+                deny_in: vec![],
             })
         );
     }
@@ -1259,6 +1365,8 @@ mod tests {
             allow_internet_access: false,
             allow_out: vec![],
             deny_out: vec!["198.51.100.0/24".to_string()],
+            allow_in: vec![],
+            deny_in: vec![],
         };
         let base = serde_json::json!({
             "id": "sbx-1",
@@ -1272,12 +1380,19 @@ mod tests {
         let info: SandboxInfo = serde_json::from_value(current).unwrap();
         assert_eq!(info.network_policy, Some(policy.clone()));
 
-        // `network` is the request key; the server never reports the policy
-        // under it, so it must not be read as an alias.
-        let mut request_key = base.clone();
-        request_key["network"] = serde_json::to_value(&policy).unwrap();
-        let info: SandboxInfo = serde_json::from_value(request_key).unwrap();
-        assert_eq!(info.network_policy, None);
+        // The response uses network for membership, separately from policy.
+        let attached: SandboxInfo = serde_json::from_str(
+            r#"{
+            "id":"sbx-1", "namespace":"default", "status":"running",
+            "resources":{"cpus":1.0,"memory_mb":1024,"disk_mb":1024},
+            "network":{"network":"build-net","address":"10.42.0.10","cidr":"10.42.0.0/24"},
+            "virtual_ip":"100.64.0.19"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(attached.network.unwrap().network, "build-net");
+        assert_eq!(attached.virtual_ip.as_deref(), Some("100.64.0.19"));
+        assert_eq!(attached.network_policy, None);
 
         let info: SandboxInfo = serde_json::from_value(base).unwrap();
         assert_eq!(info.network_policy, None);

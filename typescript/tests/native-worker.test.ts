@@ -121,10 +121,10 @@ describe("native worker boundary", () => {
       await worker.terminate();
     }
   });
-  it("preserves custom worker URL callbacks used by runtime capsules", async () => {
+  it("preserves custom worker URL callbacks", async () => {
     const resolve = vi.fn(() => pathToFileURL(workerPath));
     const binding = createWorkerBinding(new NativeWorkerClient(resolve));
-    const proxy = new binding.NativeSandboxProxyClient("http://localhost", "capsule");
+    const proxy = new binding.NativeSandboxProxyClient("http://localhost", "custom");
     expect(resolve).not.toHaveBeenCalled();
     expect((await health(proxy)).threadId).toBeGreaterThan(0);
     expect(resolve).toHaveBeenCalledOnce();
@@ -251,6 +251,13 @@ describe("native worker boundary", () => {
     expect((await health(sibling)).clientId).toBe(1);
     releaseNativeHandle(client);
     expect((await health(sibling)).clientId).toBe(1);
+  });
+
+  it("releases the temporary parent of a proxy first used after the parent closes", async () => {
+    const { client, proxy } = setup();
+    releaseNativeHandle(client);
+    expect(await health(proxy)).toMatchObject({ clients: 1, closedClients: 1 });
+    releaseNativeHandle(proxy);
   });
 
   it("rejects every in-flight call on worker failure and recreates handles only for new calls", async () => {

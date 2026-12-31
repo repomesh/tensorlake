@@ -1,5 +1,5 @@
-import { releaseNativeHandle } from "./native-worker-client.js";
-import type { SandboxClient } from "./client.js";
+import { SandboxClient, withLifecycleClient } from "./client.js";
+import { type LifecycleOwner, ProxyOwner } from "./lifecycle-owner.js";
 import {
   type ConnectDesktopOptions,
   Desktop,
@@ -13,9 +13,10 @@ import {
 import { type Traced } from "./traced.js";
 import {
   assembleCommandResult,
-  callNative,
   loadNativeSandboxBinding,
   nativeEventStream,
+  type NativeEmit,
+  type NativeSandboxClient,
   type NativeSandboxProxyClient,
 } from "./native-sandbox.js";
 import {
@@ -26,6 +27,9 @@ import {
   type CopySandboxOptions,
   type CopySandboxResponse,
   type CreateAndConnectOptions,
+  type CreateNetworkOptions,
+  type NetworkInfo,
+  type NetworkDetails,
   type CreatePtySessionOptions,
   type DaemonInfo,
   type GetOrCreateOptions,
@@ -67,11 +71,21 @@ import { nowMs, logSdkTimingEvent, sdkTimingPayloadsEnabled, logSdkTiming } from
 import { explicitProxyUrlOverride, resolveProxyTarget } from "./url.js";
 import WebSocket, { type RawData } from "ws";
 
+// Only SandboxClient.connect supplies a private owner for lazy proxy routing.
+// Direct construction and proxy-only handles keep their existing semantics.
+export const routingClient = Symbol("routingClient");
+
+interface PtyRoute {
+  owner: ProxyOwner;
+  baseUrl: string;
+  wsHeaders: Record<string, string>;
+}
+
 class SandboxProxyConnection {
   baseUrl = "";
   wsHeaders: Record<string, string> = {};
 
-  private nativeProxy: NativeSandboxProxyClient | null = null;
+  private owner: ProxyOwner | null = null;
   private resolveProxyInfo?: (
     identifier: string,
   ) => Promise<Traced<SandboxInfo>>;
@@ -81,17 +95,23 @@ class SandboxProxyConnection {
   private readonly explicitProxyUrl?: string;
   private resolveGeneration = 0;
   private closed = false;
+  private readonly options: Omit<SandboxOptions, "resolveProxyInfo" | "nativeClient">;
+  private router?: Pick<NativeSandboxClient, "connectProxy" | "selectSandboxProxyUrl">;
 
   constructor(
     private readonly sandbox: Sandbox,
-    private readonly options: SandboxOptions,
+    options: SandboxOptions,
+    routingOwner?: LifecycleOwner,
   ) {
+    const { resolveProxyInfo, nativeClient, ...proxyOptions } = options;
+    this.options = proxyOptions;
+    this.router = routingOwner ?? nativeClient;
     this.routingHint = options.routingHint;
     this.optionRoutingHint = options.routingHint;
     this.explicitProxyUrl = options.explicitProxyUrl ?? explicitProxyUrlOverride() ?? undefined;
-    this.resolveProxyInfo = options.resolveProxyInfo;
+    this.resolveProxyInfo = resolveProxyInfo;
     if (options.proxyUrl != null) {
-      this.nativeProxy = this.configureProxy(
+      this.owner = this.configureProxy(
         options.proxyUrl,
         options.sandboxId,
         options.routingHint,
@@ -105,7 +125,7 @@ class SandboxProxyConnection {
 
   async ensureResolved(): Promise<void> {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
-    if (this.nativeProxy != null) {
+    if (this.owner != null) {
       return;
     }
     if (this.resolveProxyInfo == null) {
@@ -127,7 +147,7 @@ class SandboxProxyConnection {
         if (generation !== this.resolveGeneration) {
           return;
         }
-        const proxyUrl = await this.options.nativeClient?.selectSandboxProxyUrl(
+        const proxyUrl = await this.router?.selectSandboxProxyUrl(
           info.sandboxId,
           info.sandboxUrl ?? null,
           info.ingressEndpoint ?? null,
@@ -144,7 +164,7 @@ class SandboxProxyConnection {
         this.sandbox._setLifecycleIdentifier(info.sandboxId);
         this.sandbox._setName(info.name ?? null);
         this.routingHint = info.routingHint ?? this.optionRoutingHint;
-        this.nativeProxy = this.configureProxy(
+        this.owner = this.configureProxy(
           proxyUrl,
           info.sandboxId,
           this.routingHint,
@@ -168,11 +188,33 @@ class SandboxProxyConnection {
     return this.explicitProxyUrl != null;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /**
+   * Seed proxy routing from an existing info response.
+   *
+   * Skips when the connection is closed, a proxy already exists, a lazy
+   * resolve is in flight, or the info has no usable proxy URL.
+   */
+  async seedFromInfo(info: Traced<SandboxInfo>): Promise<void> {
+    if (
+      this.closed ||
+      this.owner != null ||
+      this.resolvePromise != null ||
+      (!info.sandboxUrl?.trim() && !this.hasExplicitProxyUrl())
+    ) {
+      return;
+    }
+    await this.refreshFromInfo(info);
+  }
+
   async refreshFromInfo(info: Traced<SandboxInfo>): Promise<void> {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
     const generation = ++this.resolveGeneration;
     const routingHint = info.routingHint ?? this.optionRoutingHint;
-    const proxyUrl = await this.options.nativeClient?.selectSandboxProxyUrl(
+    const proxyUrl = await this.router?.selectSandboxProxyUrl(
       info.sandboxId,
       info.sandboxUrl ?? null,
       info.ingressEndpoint ?? null,
@@ -192,8 +234,8 @@ class SandboxProxyConnection {
     );
     this.resolvePromise = null;
     this.routingHint = routingHint;
-    releaseNativeHandle(this.nativeProxy);
-    this.nativeProxy = state.nativeProxy;
+    this.owner?.close();
+    this.owner = state.owner;
     this.baseUrl = state.baseUrl;
     this.wsHeaders = state.wsHeaders;
     this.sandbox.traceId = info.traceId;
@@ -201,33 +243,67 @@ class SandboxProxyConnection {
     this.sandbox._setName(info.name ?? null);
   }
 
-  /** Await proxy resolution and return the Rust-backed proxy client. */
-  async client(): Promise<NativeSandboxProxyClient> {
-    await this.ensureResolved();
+  async request<T>(
+    dispatch: (proxy: NativeSandboxProxyClient) => Promise<T>,
+  ): Promise<T> {
+    // Pin an already resolved proxy in the caller's turn, before close or
+    // a routing refresh can drop this connection's reference.
+    if (!this.owner) await this.ensureResolved();
+    return this.requireOwner().request(dispatch, { sandboxId: this.sandbox.sandboxId });
+  }
+
+  async withPtyRoute<T>(operation: (route: PtyRoute) => Promise<T>): Promise<T> {
+    if (!this.owner) await this.ensureResolved();
+    // Capture routing and transport together before the allocation POST.
+    const owner = new ProxyOwner(this.requireOwner());
+    try {
+      return await operation({ owner, baseUrl: this.baseUrl, wsHeaders: this.wsHeaders });
+    } finally {
+      owner.close();
+    }
+  }
+
+  async *stream(
+    start: (proxy: NativeSandboxProxyClient, emit: NativeEmit) => Promise<string>,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
+    if (!this.owner) await this.ensureResolved();
+    const owner = this.requireOwner();
+    yield* nativeEventStream(
+      (emit) => owner.stream((proxy) => start(proxy, emit)),
+      { sandboxId: this.sandbox.sandboxId },
+      signal,
+    );
+  }
+
+  private requireOwner(): ProxyOwner {
     if (this.closed) throw new SandboxError("Sandbox connection is closed");
-    if (this.nativeProxy == null) {
+    if (this.owner == null) {
       throw new SandboxError(
         "server response did not include sandbox_url; refusing to derive a proxy URL",
       );
     }
-    return this.nativeProxy;
+    return this.owner;
   }
 
   close(): void {
     this.closed = true;
     this.resolveGeneration += 1;
-    releaseNativeHandle(this.nativeProxy);
+    this.owner?.close();
+    this.owner = null;
+    this.resolveProxyInfo = undefined;
+    this.router = undefined;
   }
 
   private configureProxy(
     proxyUrl: string,
     sandboxId: string,
     routingHint?: string,
-  ): NativeSandboxProxyClient {
+  ): ProxyOwner {
     const state = this.buildProxyState(proxyUrl, sandboxId, routingHint);
     this.baseUrl = state.baseUrl;
     this.wsHeaders = state.wsHeaders;
-    return state.nativeProxy;
+    return state.owner;
   }
 
   private buildProxyState(
@@ -235,7 +311,7 @@ class SandboxProxyConnection {
     sandboxId: string,
     routingHint?: string,
   ): {
-    nativeProxy: NativeSandboxProxyClient;
+    owner: ProxyOwner;
     baseUrl: string;
     wsHeaders: Record<string, string>;
   } {
@@ -265,8 +341,8 @@ class SandboxProxyConnection {
     // Prefer minting from the shared lifecycle client so the proxy reuses its
     // connection pool; fall back to a standalone client when none was wired.
     let nativeProxy: NativeSandboxProxyClient;
-    if (this.options.nativeClient) {
-      nativeProxy = this.options.nativeClient.connectProxy(
+    if (this.router) {
+      nativeProxy = this.router.connectProxy(
         proxyUrl,
         sandboxId,
         routingHint ?? null,
@@ -285,7 +361,7 @@ class SandboxProxyConnection {
         this.proxyRequestTimeoutSec(),
       );
     }
-    return { nativeProxy, baseUrl, wsHeaders };
+    return { owner: new ProxyOwner(nativeProxy), baseUrl, wsHeaders };
   }
 
   private proxyRequestTimeoutSec(): number | null {
@@ -333,6 +409,19 @@ export interface PtyConnectionOptions {
 export interface CreatePtyOptions
   extends CreatePtySessionOptions,
     PtyConnectionOptions {}
+
+// Keep the route across disconnects, but only hold a transport while connected.
+const ptyRoutes = new WeakMap<Pty, {
+  acquire: () => ProxyOwner;
+  owner?: ProxyOwner;
+}>();
+
+function releasePtyOwner(pty: Pty, expected?: ProxyOwner): void {
+  const route = ptyRoutes.get(pty);
+  if (!route?.owner || (expected && route.owner !== expected)) return;
+  route.owner.close();
+  route.owner = undefined;
+}
 
 export class Pty {
   readonly sessionId: string;
@@ -391,6 +480,9 @@ export class Pty {
       return this.connectPromise;
     }
 
+    const route = ptyRoutes.get(this);
+    if (route) route.owner ??= route.acquire();
+    const owner = route?.owner;
     this.intentionalDisconnect = false;
 
     this.connectPromise = new Promise<this>((resolve, reject) => {
@@ -414,7 +506,7 @@ export class Pty {
         const bytes = normalizePtyMessage(message);
         const opcode = bytes[0];
 
-        if (opcode === PTY_OP_DATA) {
+        if (opcode === PTY_OP_DATA && this.socket === socket) {
           const payload = bytes.subarray(1);
           for (const handler of this.dataHandlers) {
             handler(payload);
@@ -423,6 +515,9 @@ export class Pty {
         }
 
         if (opcode === PTY_OP_EXIT && bytes.length >= 5) {
+          // Exit belongs to the session. A previous socket can deliver it
+          // after reconnect, but must never release the new socket's owner.
+          if (this.socket === socket) releasePtyOwner(this, owner);
           this.finishWait(bytes.readInt32BE(1));
         }
       });
@@ -432,31 +527,29 @@ export class Pty {
           ? reason.toString("utf8")
           : String(reason);
 
-        if (this.socket === socket) {
+        const current = this.socket === socket;
+        if (current) {
+          releasePtyOwner(this, owner);
           this.socket = null;
-        }
-        this.connectPromise = null;
-
-        if (this.exitCode != null) {
-          this.finishWait(this.exitCode);
-          return;
+          this.connectPromise = null;
         }
 
         if (closeReason.startsWith("exit:")) {
           const parsed = Number.parseInt(closeReason.slice(5), 10);
           this.finishWait(Number.isNaN(parsed) ? -1 : parsed);
-          return;
         }
 
-        if (this.intentionalDisconnect) {
-          this.intentionalDisconnect = false;
-          return;
-        }
-
+        // Settle this connection attempt independently of the session result.
         if (!opened) {
           reject(new SandboxError(
             `PTY websocket closed before READY completed: ${code} ${closeReason || "no reason"}`,
           ));
+          return;
+        }
+        if (!current || this.exitCode != null) return;
+
+        if (this.intentionalDisconnect) {
+          this.intentionalDisconnect = false;
           return;
         }
 
@@ -479,7 +572,18 @@ export class Pty {
       });
     });
 
-    return this.connectPromise;
+    const connecting = this.connectPromise;
+    try {
+      return await connecting;
+    } catch (error) {
+      // A failed upgrade or READY send may reject before the close event.
+      if (this.connectPromise === connecting) {
+        this.connectPromise = null;
+        releasePtyOwner(this, owner);
+        this.disconnect();
+      }
+      throw error;
+    }
   }
 
   async sendInput(input: string | Uint8Array): Promise<void> {
@@ -495,6 +599,8 @@ export class Pty {
   disconnect(code = 1000, reason = "client disconnect"): void {
     if (!this.socket) return;
     this.intentionalDisconnect = true;
+    releasePtyOwner(this);
+    this.connectPromise = null;
     this.socket.close(code, reason);
   }
 
@@ -503,7 +609,10 @@ export class Pty {
   }
 
   async kill(): Promise<void> {
-    await this.killSession();
+    const owner = ptyRoutes.get(this)?.owner;
+    if (!owner) return this.killSession();
+    await owner.request((proxy) => proxy.deletePtySession(this.sessionId));
+    releasePtyOwner(this, owner);
   }
 
   private requireOpenSocket(): WebSocket {
@@ -528,6 +637,18 @@ export class Pty {
     this.waitSettled = true;
     this.rejectWait(error);
   }
+}
+
+function ptyWebSocketUrl(baseUrl: string, sessionId: string): string {
+  let wsBase: string;
+  if (baseUrl.startsWith("https://")) {
+    wsBase = "wss://" + baseUrl.slice(8);
+  } else if (baseUrl.startsWith("http://")) {
+    wsBase = "ws://" + baseUrl.slice(7);
+  } else {
+    wsBase = baseUrl;
+  }
+  return `${wsBase}/api/v1/pty/${sessionId}/ws`;
 }
 
 function normalizePtyMessage(message: RawData): Buffer {
@@ -570,9 +691,18 @@ function sendPtyFrame(socket: WebSocket, frame: Buffer): Promise<void> {
 const GET_OR_CREATE_ATTEMPTS = 4;
 const GET_OR_CREATE_RETRY_DELAY_MS = 500;
 
-// `bindOutcome` is read-only for callers; `getOrCreate` is the one writer.
-function markBindOutcome(sandbox: Sandbox, outcome: GetOrCreateOutcome): Sandbox {
-  (sandbox as { bindOutcome: GetOrCreateOutcome }).bindOutcome = outcome;
+// `bindOutcome` and `bindInfo` are read-only for callers. `getOrCreate` is the one writer.
+function markBindOutcome(
+  sandbox: Sandbox,
+  outcome: GetOrCreateOutcome,
+  info: Traced<SandboxInfo> | null,
+): Sandbox {
+  const mutable = sandbox as {
+    bindOutcome: GetOrCreateOutcome;
+    bindInfo: Traced<SandboxInfo> | null;
+  };
+  mutable.bindOutcome = outcome;
+  mutable.bindInfo = info;
   return sandbox;
 }
 
@@ -584,15 +714,34 @@ export class Sandbox {
    * `connect`.
    */
   readonly bindOutcome: GetOrCreateOutcome | null = null;
+  /**
+   * Snapshot of the sandbox info that {@link Sandbox.getOrCreate} used to
+   * route this handle.
+   *
+   * - `"attached"`: the info from the existence check, or from the poll that
+   *   saw `running` when the sandbox was `pending`.
+   * - `"resumed"`: the info from the poll that saw `running`.
+   * - `"created"`, `create`, or `connect`: `null`.
+   *
+   * This field stays fixed after bind time. Call `info()` to fetch live data
+   * from the server.
+   */
+  readonly bindInfo: Traced<SandboxInfo> | null = null;
   private readonly proxy: SandboxProxyConnection;
   private ownsSandbox = false;
   private lifecycleClient: SandboxClient | null = null;
+  private routingClient?: SandboxClient;
+  private reopenLifecycle?: () => SandboxClient;
   private lifecycleIdentifier: string;
   private sandboxName: string | null = null;
 
   constructor(options: SandboxOptions) {
     this.lifecycleIdentifier = options.sandboxId;
-    this.proxy = new SandboxProxyConnection(this, options);
+    const { [routingClient]: routing, ...proxyOptions } = options as SandboxOptions & {
+      [routingClient]?: { client: SandboxClient; owner: LifecycleOwner };
+    };
+    this.routingClient = routing?.client;
+    this.proxy = new SandboxProxyConnection(this, proxyOptions, routing?.owner);
   }
 
   /**
@@ -636,12 +785,21 @@ export class Sandbox {
   /** @internal Used by SandboxClient.createAndConnect to set ownership. */
   _setOwner(client: SandboxClient): void {
     this.ownsSandbox = true;
-    this.lifecycleClient = client;
+    this._setLifecycleClient(client);
   }
 
   /** @internal Used by PendingSandbox.ready for a non-owning handle. */
   _setLifecycleClient(client: SandboxClient): void {
     this.lifecycleClient = client;
+    this._takeLifecycleOwnership();
+  }
+
+  /** @internal Promote the proxy's independent owner to serve lifecycle calls too. */
+  _takeLifecycleOwnership(): void {
+    if (this.routingClient) {
+      this.lifecycleClient = this.routingClient;
+      this.routingClient = undefined;
+    }
   }
 
   // --- Static factory methods ---
@@ -678,24 +836,26 @@ export class Sandbox {
   static async create(
     options?: CreateAndConnectOptions & Partial<SandboxClientOptions>,
   ): Promise<PendingSandbox | Sandbox> {
-    // Dynamic import to break the circular dependency (client.ts imports Sandbox).
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    if (options?.wait === false) {
-      if (options.poolId != null) {
-        throw new SandboxError(
-          "wait: false cannot be combined with poolId: a pool claim is answered synchronously",
-        );
+    try {
+      if (options?.wait === false) {
+        if (options.poolId != null) {
+          throw new SandboxError(
+            "wait: false cannot be combined with poolId: a pool claim is answered synchronously",
+          );
+        }
+        const requestTimeout =
+          options.requestTimeout ?? options.startupTimeout ?? undefined;
+        return await client.requestPending(options, {
+          proxyUrl: options.proxyUrl,
+          requestTimeout,
+          ownsSandbox: true,
+        });
       }
-      const requestTimeout =
-        options.requestTimeout ?? options.startupTimeout ?? undefined;
-      return client.requestPending(options, {
-        proxyUrl: options.proxyUrl,
-        requestTimeout,
-        ownsSandbox: true,
-      });
+      return await client.createAndConnect(options);
+    } finally {
+      client.close();
     }
-    return client.createAndConnect(options);
   }
 
   /**
@@ -710,16 +870,19 @@ export class Sandbox {
   static async connect(
     options: ConnectOptions & Partial<SandboxClientOptions>,
   ): Promise<Sandbox> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    const sandbox = client.connect(
-      options.sandboxId,
-      options.proxyUrl,
-      options.routingHint,
-      options.requestTimeout,
-    );
-    sandbox.lifecycleClient = client;
-    return sandbox;
+    try {
+      const sandbox = client.connect(
+        options.sandboxId,
+        options.proxyUrl,
+        options.routingHint,
+        options.requestTimeout,
+      );
+      sandbox._takeLifecycleOwnership();
+      return sandbox;
+    } finally {
+      client.close();
+    }
   }
 
   /**
@@ -740,16 +903,19 @@ export class Sandbox {
    *    flight), wait until it is `Running`, the same way `create` blocks
    *    for its own caller.
    * 5. When the sandbox is suspended, `resume()` it. Disable with
-   *    `resume: false`.
+   *    `resume: false`. When `resume` is `false`, proxy traffic wakes the
+   *    sandbox if `autoResume` is enabled. Otherwise call `resume()` first.
    *
    * Concurrent callers that use the same name all converge on the same
    * sandbox. The configuration options (`image`, `cpus`, ...) apply only
    * when the call creates a new sandbox; an existing sandbox is returned
    * as-is, with whatever configuration it already has.
    *
-   * The returned handle carries the canonical `sandboxId` (not the name)
-   * and records what the call did in `bindOutcome`: `"created"`,
-   * `"attached"`, or `"resumed"`. See {@link GetOrCreateOutcome}.
+   * The returned handle carries the canonical `sandboxId` (not the name).
+   * It records what the call did in `bindOutcome` (`"created"`, `"attached"`,
+   * or `"resumed"`) and keeps the bind-time info in `bindInfo`. For an
+   * existing sandbox, the handle routes proxy traffic from `bindInfo`. See
+   * {@link GetOrCreateOutcome}.
    *
    * For about a second after `terminate()`, the name still resolves and
    * the sandbox still reports `running`. A `getOrCreate` in that window
@@ -798,25 +964,28 @@ export class Sandbox {
         // still terminating). Give the server a moment.
         await sleep(GET_OR_CREATE_RETRY_DELAY_MS * attempt);
       }
+      let sandbox: Sandbox | undefined;
+      let bound = false;
       try {
-        const sandbox = await Sandbox.connect({
+        sandbox = await Sandbox.connect({
           ...createOptions,
           sandboxId: name,
         });
-        // connect returns a lazy handle without checking that the name
-        // exists; this status fetch is the existence check that routes a
-        // free name to the create step below.
-        const status = await sandbox.status();
+        // connect returns a lazy handle without checking that the name exists.
+        // This info fetch checks existence and provides the routing data.
+        const info = await sandbox.info();
+        const status = info.status;
         if (status === SandboxStatus.PENDING) {
-          // Another caller's create is still starting this sandbox. Match
-          // create(): block until Running, then pick up fresh proxy
-          // routing before handing the sandbox out.
+          // Another caller's create is still starting this sandbox. Block
+          // until Running and refresh proxy routing before returning.
           const waitTimeout = createOptions.requestTimeout ?? 300;
-          await sandbox.refreshRoutingWhenRunning(
+          const running = await sandbox.refreshRoutingWhenRunning(
             Date.now() + waitTimeout * 1000,
             0.5,
             waitTimeout,
           );
+          bound = true;
+          return markBindOutcome(sandbox, "attached", running);
         } else if (
           resume &&
           (status === SandboxStatus.SUSPENDED ||
@@ -829,43 +998,47 @@ export class Sandbox {
             // progress; wait for the suspend to settle first.
             settled = await sandbox.waitOutSuspending(waitTimeout, name);
           }
+          let running: Traced<SandboxInfo>;
           if (settled === SandboxStatus.SUSPENDED) {
-            await sandbox.resume({ timeout: waitTimeout });
+            running = await sandbox.resumeAndRefresh({ timeout: waitTimeout });
           } else if (settled === SandboxStatus.TERMINATED) {
             // The sandbox died while suspending; the name may be free
             // again. Retry the loop.
             continue;
           } else {
-            // Another caller resumed it first. The resumed sandbox may
-            // live elsewhere, so this handle's routing from before the
-            // suspend is stale. Match the PENDING branch: block until
-            // Running with fresh proxy routing.
-            await sandbox.refreshRoutingWhenRunning(
+            // Another caller resumed it first. Wait until Running and refresh
+            // proxy routing from the server response.
+            running = await sandbox.refreshRoutingWhenRunning(
               Date.now() + waitTimeout * 1000,
               0.5,
               waitTimeout,
             );
           }
-          return markBindOutcome(sandbox, "resumed");
+          bound = true;
+          return markBindOutcome(sandbox, "resumed", running);
         }
-        return markBindOutcome(sandbox, "attached");
+        await sandbox.seedProxyFromInfo(info);
+        bound = true;
+        return markBindOutcome(sandbox, "attached", info);
       } catch (err) {
         if (!(err instanceof SandboxNotFoundError)) throw err;
-        try {
-          const created = await Sandbox.create({ ...createOptions, name });
-          return markBindOutcome(created, "created");
-        } catch (createErr) {
-          if (
-            createErr instanceof RemoteAPIError &&
-            createErr.statusCode === 409
-          ) {
-            // Lost the create race: another caller claimed the name first.
-            // Loop back and attach to the winner.
-            lastConflict = createErr;
-            continue;
-          }
-          throw createErr;
+      } finally {
+        if (sandbox && !bound) sandbox.close();
+      }
+      try {
+        const created = await Sandbox.create({ ...createOptions, name });
+        return markBindOutcome(created, "created", null);
+      } catch (createErr) {
+        if (
+          createErr instanceof RemoteAPIError &&
+          createErr.statusCode === 409
+        ) {
+          // Lost the create race: another caller claimed the name first.
+          // Loop back and attach to the winner.
+          lastConflict = createErr;
+          continue;
         }
+        throw createErr;
       }
     }
     const giveUp = new SandboxError(
@@ -884,9 +1057,12 @@ export class Sandbox {
     snapshotId: string,
     options?: Partial<SandboxClientOptions>,
   ): Promise<SnapshotInfo> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.getSnapshot(snapshotId);
+    try {
+      return await client.getSnapshot(snapshotId);
+    } finally {
+      client.close();
+    }
   }
 
   /** Delete a snapshot by ID. No sandbox handle needed. */
@@ -894,44 +1070,119 @@ export class Sandbox {
     snapshotId: string,
     options?: Partial<SandboxClientOptions>,
   ): Promise<void> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    await client.deleteSnapshot(snapshotId);
+    try {
+      await client.deleteSnapshot(snapshotId);
+    } finally {
+      client.close();
+    }
   }
 
   /** List all sandboxes. No sandbox handle needed. */
   static async list(
     options?: Partial<SandboxClientOptions>,
   ): Promise<SandboxInfo[]> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.list();
+    try {
+      return await client.list();
+    } finally {
+      client.close();
+    }
   }
 
   /** List all snapshots in the project. No sandbox handle needed. */
   static async listSnapshots(
     options?: Partial<SandboxClientOptions>,
   ): Promise<SnapshotInfo[]> {
-    const { SandboxClient } = await import("./client.js");
     const client = new SandboxClient(options, /* _internal */ true);
-    return client.listSnapshots();
+    try {
+      return await client.listSnapshots();
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Create a private network. Omit the ID or CIDR for automatic allocation. */
+  static async createNetwork(
+    options?: CreateNetworkOptions & Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkInfo>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.createNetwork(options);
+    } finally {
+      client.close();
+    }
+  }
+
+  /** List private networks in the project. */
+  static async listNetworks(
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkInfo[]>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.listNetworks();
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Get a network and the private address assigned to each member. */
+  static async getNetwork(
+    networkId: string,
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<Traced<NetworkDetails>> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      return await client.getNetwork(networkId);
+    } finally {
+      client.close();
+    }
+  }
+
+  /** Delete an empty private network. */
+  static async deleteNetwork(
+    networkId: string,
+    options?: Partial<SandboxClientOptions>,
+  ): Promise<void> {
+    const client = new SandboxClient(options, /* _internal */ true);
+    try {
+      await client.deleteNetwork(networkId);
+    } finally {
+      client.close();
+    }
   }
 
   // --- Instance lifecycle methods ---
 
+  private getLifecycleClient(): SandboxClient | null {
+    if (this.reopenLifecycle) {
+      console.warn(
+        "[tensorlake] Calling lifecycle methods after Sandbox.close() is deprecated " +
+          "and will fail in a future release. Use Sandbox.connect() to get a new handle.",
+      );
+      this.lifecycleClient = this.reopenLifecycle();
+      this.reopenLifecycle = undefined;
+    }
+    return this.lifecycleClient;
+  }
+
   private requireLifecycleClient(operation: string): SandboxClient {
-    if (!this.lifecycleClient) {
+    const client = this.getLifecycleClient();
+    if (!client) {
       throw new SandboxError(
         `Cannot ${operation}: no lifecycle client available. ` +
           "Use Sandbox.create() or Sandbox.connect() to get a lifecycle-aware handle.",
       );
     }
-    return this.lifecycleClient;
+    return client;
   }
 
   /** Fetch the current sandbox information from the server on demand. */
   async info(): Promise<Traced<SandboxInfo>> {
-    const client = this.requireLifecycleClient("info");
+    return this.fetchInfo(this.requireLifecycleClient("info"));
+  }
+
+  private async fetchInfo(client: SandboxClient): Promise<Traced<SandboxInfo>> {
     const info = await client.get(this.lifecycleIdentifier);
     this._setLifecycleIdentifier(info.sandboxId);
     this._setName(info.name ?? null);
@@ -1010,17 +1261,32 @@ export class Sandbox {
    * reconnect before issuing process/file/PTY operations.
    */
   async resume(options?: SuspendResumeOptions): Promise<void> {
-    const client = this.requireLifecycleClient("resume");
-    const wait = options?.wait !== false;
-    const timeout = options?.timeout ?? 300;
-    const pollInterval = options?.pollInterval ?? 1;
-    const deadline = Date.now() + timeout * 1000;
-    await client.resume(this.lifecycleIdentifier, {
-      ...options,
-      timeout: Math.max(0, (deadline - Date.now()) / 1000),
+    if (options?.wait === false || this.proxy.isClosed) {
+      const client = this.requireLifecycleClient("resume");
+      await client.resume(this.lifecycleIdentifier, options);
+      return;
+    }
+    await this.resumeAndRefresh(options);
+  }
+
+  private async resumeAndRefresh(
+    options?: Omit<SuspendResumeOptions, "wait">,
+  ): Promise<Traced<SandboxInfo>> {
+    return withLifecycleClient(this.requireLifecycleClient("resume"), async (client) => {
+      const timeout = options?.timeout ?? 300;
+      const pollInterval = options?.pollInterval ?? 1;
+      const deadline = Date.now() + timeout * 1000;
+      await client.resume(this.lifecycleIdentifier, {
+        ...options,
+        wait: true,
+        timeout: Math.max(0, (deadline - Date.now()) / 1000),
+      });
+      return this.refreshRoutingWhenRunning(deadline, pollInterval, timeout, client);
     });
-    if (!wait) return;
-    await this.refreshRoutingWhenRunning(deadline, pollInterval, timeout);
+  }
+
+  private async seedProxyFromInfo(info: Traced<SandboxInfo>): Promise<void> {
+    await this.proxy.seedFromInfo(info);
   }
 
   /**
@@ -1055,8 +1321,8 @@ export class Sandbox {
     deadline: number,
     pollInterval: number,
     timeout: number,
-  ): Promise<void> {
-    const client = this.requireLifecycleClient("refresh proxy routing");
+    client = this.requireLifecycleClient("refresh proxy routing"),
+  ): Promise<Traced<SandboxInfo>> {
     let last: SandboxInfo | undefined;
     while (Date.now() < deadline) {
       const info = await client.get(this.lifecycleIdentifier);
@@ -1064,8 +1330,8 @@ export class Sandbox {
         info.status === SandboxStatus.RUNNING &&
         (info.sandboxUrl != null || this.proxy.hasExplicitProxyUrl())
       ) {
-        await this.proxy.refreshFromInfo(info);
-        return;
+        if (!this.proxy.isClosed) await this.proxy.refreshFromInfo(info);
+        return info;
       }
       if (info.status === SandboxStatus.TERMINATED) {
         throw new SandboxError(
@@ -1175,19 +1441,41 @@ export class Sandbox {
     return client.listSandboxSnapshots(this.lifecycleIdentifier);
   }
 
-  /** Close the proxy connection. The sandbox keeps running. */
+  /**
+   * Release local proxy and lifecycle clients owned by this handle. The
+   * sandbox keeps running. Safe to repeat. Native cleanup runs on the worker.
+   *
+   * In-flight lifecycle operations and dispatched buffered proxy requests can
+   * finish. Active output streams are cancelled. New proxy and lifecycle
+   * operations are unsupported after close(). Use Sandbox.connect() for a
+   * new handle. For compatibility only, lifecycle calls temporarily recreate
+   * a client and warn. This behavior is deprecated.
+   */
   close(): void {
     this.proxy.close();
+    const client = this.lifecycleClient;
+    if (!client) {
+      this.routingClient?.close();
+      this.routingClient = undefined;
+      return;
+    }
+    this.reopenLifecycle = client._lifecycleFactory();
+    this.lifecycleClient = null;
+    client.close();
   }
 
-  /** Terminate the sandbox and release all resources. */
+  /** Delete the sandbox and release this handle's clients even if deletion fails. */
   async terminate(): Promise<void> {
-    const client = this.lifecycleClient;
+    const client = this.getLifecycleClient();
     this.ownsSandbox = false;
     this.lifecycleClient = null;
-    this.close();
-    if (client) {
-      await client.delete(this.lifecycleIdentifier);
+    this.proxy.close();
+    try {
+      await client?.delete(this.lifecycleIdentifier);
+    } finally {
+      client?.close();
+      this.routingClient?.close();
+      this.routingClient = undefined;
     }
   }
 
@@ -1221,12 +1509,10 @@ export class Sandbox {
       command_length: command.length,
     });
 
-    const proxy = await this.proxy.client();
-    const { traceId, events, outputTruncated } = await callNative(
-      () => maxOutputBytes === undefined
+    const { traceId, events, outputTruncated } = await this.proxy.request(
+      (proxy) => maxOutputBytes === undefined
         ? proxy.runProcess(JSON.stringify(body))
         : proxy.runProcessWithOutputLimit(JSON.stringify(body), maxOutputBytes),
-      { sandboxId: this.sandboxId },
     );
     const { exitCode, stdout, stderr, reason } = assembleCommandResult(events);
     logSdkTiming("sandbox.run", "complete", opStart, {
@@ -1286,20 +1572,15 @@ export class Sandbox {
       payload.health_check = toSnakeKeys(options.healthCheck);
     }
 
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.startProcess(JSON.stringify(payload)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.startProcess(JSON.stringify(payload)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
 
   /** List all processes (running and exited) tracked by the sandbox daemon. */
   async listProcesses(): Promise<Traced<ProcessInfo[]>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.listProcesses(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.listProcesses());
     const parsed = JSON.parse(json) as { processes?: Record<string, unknown>[] };
     const processes = (parsed.processes ?? []).map(
       (p) => fromSnakeKeys(p) as ProcessInfo,
@@ -1311,42 +1592,39 @@ export class Sandbox {
   async getLogs(
     options?: GetSandboxLogsOptions,
   ): Promise<Traced<SandboxLogsResponse>> {
-    const client = this.requireLifecycleClient("get_logs");
-    const info = await this.info();
-    return client.getLogs(info.sandboxId, options);
+    return withLifecycleClient(this.requireLifecycleClient("get_logs"), async (client) => {
+      const info = await this.fetchInfo(client);
+      return client.getLogs(info.sandboxId, options);
+    });
   }
 
   /** List processes available as persisted-log filters for this sandbox. */
   async listLogProcesses(): Promise<Traced<SandboxProcessLogFiltersResponse>> {
-    const client = this.requireLifecycleClient("list_log_processes");
-    const info = await this.info();
-    return client.listLogProcesses(info.sandboxId);
+    return withLifecycleClient(this.requireLifecycleClient("list_log_processes"), async (client) => {
+      const info = await this.fetchInfo(client);
+      return client.listLogProcesses(info.sandboxId);
+    });
   }
 
   /** Get current status and metadata for a process. `process` is a PID or process name given on creation. */
   async getProcess(process: number | string): Promise<Traced<ProcessInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getProcess(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getProcess(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
 
   /** Send SIGKILL to a process (or stop a managed process). `process` is a PID or process name given on creation. */
   async killProcess(process: number | string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.killProcess(String(process)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.killProcess(String(process)),
+    );
   }
 
   /** Restart a managed process. `process` is a PID or process name given on creation. */
   async restartProcess(process: number | string): Promise<Traced<ProcessInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.restartProcess(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.restartProcess(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ProcessInfo, { traceId });
   }
@@ -1356,10 +1634,8 @@ export class Sandbox {
     process: number | string,
     signal: number,
   ): Promise<Traced<SendSignalResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.sendSignal(String(process), signal),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.sendSignal(String(process), signal),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as SendSignalResponse, {
       traceId,
@@ -1370,46 +1646,38 @@ export class Sandbox {
 
   /** Write bytes to a process's stdin (must be started with `stdinMode: StdinMode.PIPE`). `process` is a PID or process name given on creation. */
   async writeStdin(process: number | string, data: Uint8Array): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.writeStdin(String(process), Buffer.from(data)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.writeStdin(String(process), Buffer.from(data)),
+    );
   }
 
   /** Close a process's stdin pipe, signalling EOF. `process` is a PID or process name given on creation. */
   async closeStdin(process: number | string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.closeStdin(String(process)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.closeStdin(String(process)),
+    );
   }
 
   /** Return all captured stdout lines produced so far. `process` is a PID or process name given on creation. */
   async getStdout(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getStdout(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getStdout(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
 
   /** Return all captured stderr lines produced so far. `process` is a PID or process name given on creation. */
   async getStderr(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getStderr(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getStderr(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
 
   /** Return all captured stdout+stderr lines produced so far. `process` is a PID or process name given on creation. */
   async getOutput(process: number | string): Promise<Traced<OutputResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.getOutput(String(process)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await this.proxy.request(
+      (proxy) => proxy.getOutput(String(process)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as OutputResponse, { traceId });
   }
@@ -1421,10 +1689,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followStdout(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followStdout(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1436,10 +1702,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followStderr(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followStderr(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1451,10 +1715,8 @@ export class Sandbox {
     process: number | string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<OutputEvent> {
-    const proxy = await this.proxy.client();
-    for await (const raw of nativeEventStream(
-      (emit) => proxy.followOutput(String(process), emit),
-      { sandboxId: this.sandboxId },
+    for await (const raw of this.proxy.stream(
+      (proxy, emit) => proxy.followOutput(String(process), emit),
       options?.signal,
     )) {
       yield fromSnakeKeys(raw) as OutputEvent;
@@ -1465,33 +1727,25 @@ export class Sandbox {
 
   /** Read a file from the sandbox and return its raw bytes. */
   async readFile(path: string): Promise<Traced<Uint8Array>> {
-    const proxy = await this.proxy.client();
-    const { traceId, data } = await callNative(() => proxy.readFile(path), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, data } = await this.proxy.request((proxy) => proxy.readFile(path));
     return Object.assign(Uint8Array.from(data), { traceId });
   }
 
   /** Write raw bytes to a file in the sandbox, creating it if it does not exist. */
   async writeFile(path: string, content: Uint8Array): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.writeFile(path, Buffer.from(content)), {
-      sandboxId: this.sandboxId,
-    });
+    await this.proxy.request(
+      (proxy) => proxy.writeFile(path, Buffer.from(content)),
+    );
   }
 
   /** Delete a file from the sandbox. */
   async deleteFile(path: string): Promise<void> {
-    const proxy = await this.proxy.client();
-    await callNative(() => proxy.deleteFile(path), { sandboxId: this.sandboxId });
+    await this.proxy.request((proxy) => proxy.deleteFile(path));
   }
 
   /** List the contents of a directory in the sandbox. */
   async listDirectory(path: string): Promise<Traced<ListDirectoryResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.listDirectory(path), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.listDirectory(path));
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as ListDirectoryResponse, {
       traceId,
     });
@@ -1503,6 +1757,13 @@ export class Sandbox {
   async createPtySession(
     options: CreatePtySessionOptions,
   ): Promise<Traced<PtySessionInfo>> {
+    return this.proxy.withPtyRoute((route) => this.allocatePty(route, options));
+  }
+
+  private async allocatePty(
+    route: PtyRoute,
+    options: CreatePtySessionOptions,
+  ): Promise<Traced<PtySessionInfo>> {
     const payload: Record<string, unknown> = {
       command: options.command,
       rows: options.rows ?? 24,
@@ -1512,27 +1773,25 @@ export class Sandbox {
     if (options.env != null) payload.env = options.env;
     if (options.workingDir != null) payload.working_dir = options.workingDir;
 
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(
-      () => proxy.createPtySession(JSON.stringify(payload)),
-      { sandboxId: this.sandboxId },
+    const { traceId, json } = await route.owner.request(
+      (proxy) => proxy.createPtySession(JSON.stringify(payload)),
     );
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as PtySessionInfo, { traceId });
   }
 
-  /** Create a PTY session and connect to it immediately. Cleans up the session if the WebSocket connection fails. */
+  /** Create a PTY session and connect to it immediately. Roll back allocation if attachment fails. */
   async createPty(options: CreatePtyOptions): Promise<Pty> {
-    const { onData, onExit, ...createOptions } = options;
-    const session = await this.createPtySession(createOptions);
-    try {
-      return await this.connectPty(session.sessionId, session.token, { onData, onExit });
-    } catch (error) {
+    return this.proxy.withPtyRoute(async (route) => {
+      const session = await this.allocatePty(route, options);
       try {
-        const proxy = await this.proxy.client();
-        await proxy.deletePtySession(session.sessionId);
-      } catch {}
-      throw error;
-    }
+        return await this.attachPty(route, session.sessionId, session.token, options);
+      } catch (error) {
+        try {
+          await route.owner.request((proxy) => proxy.deletePtySession(session.sessionId));
+        } catch {}
+        throw error;
+      }
+    });
   }
 
   /** Attach to an existing PTY session by ID and token and return a connected `Pty` handle. */
@@ -1541,30 +1800,36 @@ export class Sandbox {
     token: string,
     options?: PtyConnectionOptions,
   ): Promise<Pty> {
-    await this.proxy.ensureResolved();
+    return this.proxy.withPtyRoute((route) => this.attachPty(route, sessionId, token, options));
+  }
+
+  private async attachPty(
+    route: PtyRoute,
+    sessionId: string,
+    token: string,
+    options?: PtyConnectionOptions,
+  ): Promise<Pty> {
+    const acquire = route.owner.reconnectFactory();
     const pty = new Pty({
       sessionId,
       token,
-      wsUrl: this.ptyWsUrl(sessionId),
-      wsHeaders: {
-        ...this.wsHeaders,
-        "X-PTY-Token": token,
-      },
+      wsUrl: ptyWebSocketUrl(route.baseUrl, sessionId),
+      wsHeaders: { ...route.wsHeaders, "X-PTY-Token": token },
       killSession: async () => {
-        const proxy = await this.proxy.client();
-        await proxy.deletePtySession(sessionId);
+        // A detached PTY can still be killed on its original route.
+        const owner = acquire();
+        try {
+          await owner.request((proxy) => proxy.deletePtySession(sessionId));
+        } finally {
+          owner.close();
+        }
       },
     });
 
-    if (options?.onData) {
-      pty.onData(options.onData);
-    }
-    if (options?.onExit) {
-      pty.onExit(options.onExit);
-    }
-
-    await pty.connect();
-    return pty;
+    if (options?.onData) pty.onData(options.onData);
+    if (options?.onExit) pty.onExit(options.onExit);
+    ptyRoutes.set(pty, { acquire, owner: new ProxyOwner(route.owner) });
+    return pty.connect();
   }
 
   /** Open a TCP tunnel to a port inside the sandbox and return the local listener. */
@@ -1657,34 +1922,20 @@ export class Sandbox {
    * header instead.
    */
   ptyWsUrl(sessionId: string): string {
-    let wsBase: string;
-    if (this.baseUrl.startsWith("https://")) {
-      wsBase = "wss://" + this.baseUrl.slice(8);
-    } else if (this.baseUrl.startsWith("http://")) {
-      wsBase = "ws://" + this.baseUrl.slice(7);
-    } else {
-      wsBase = this.baseUrl;
-    }
-    return `${wsBase}/api/v1/pty/${sessionId}/ws`;
+    return ptyWebSocketUrl(this.baseUrl, sessionId);
   }
 
   // --- Health ---
 
   /** Check the sandbox daemon health. */
   async health(): Promise<Traced<HealthResponse>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.health(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.health());
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as HealthResponse, { traceId });
   }
 
   /** Get sandbox daemon info (version, uptime, process counts). */
   async daemonInfo(): Promise<Traced<DaemonInfo>> {
-    const proxy = await this.proxy.client();
-    const { traceId, json } = await callNative(() => proxy.info(), {
-      sandboxId: this.sandboxId,
-    });
+    const { traceId, json } = await this.proxy.request((proxy) => proxy.info());
     return Object.assign(fromSnakeKeys(JSON.parse(json)) as DaemonInfo, { traceId });
   }
 }

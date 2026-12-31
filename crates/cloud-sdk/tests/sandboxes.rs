@@ -5,10 +5,10 @@ use tensorlake::{
     sandboxes::{
         SandboxProxyClient, SandboxesClient, TERMINATION_REASON_NO_CAPACITY,
         models::{
-            ClaimSandboxRequest, CreateSandboxPoolRequest, CreateSandboxRequest,
-            CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest, NetworkConfig,
-            NetworkPolicyUpdate, SandboxPoolRequest, UpdateSandboxPoolRequest,
-            UpdateSandboxRequest,
+            ClaimSandboxRequest, CreateNetworkRequest, CreateSandboxPoolRequest,
+            CreateSandboxRequest, CreateSandboxResources, FileSystemMount, GpuModel, GpuRequest,
+            NetworkConfig, NetworkMembership, NetworkPolicyUpdate, SandboxCapability,
+            SandboxPoolRequest, UpdateSandboxPoolRequest, UpdateSandboxRequest,
         },
     },
 };
@@ -368,10 +368,13 @@ async fn pool_network_policy_is_sent_and_preserved_on_update() {
         allow_internet_access: false,
         allow_out: vec!["10.0.0.0/8".to_string()],
         deny_out: vec!["192.0.2.0/24".to_string()],
+        allow_in: vec![],
+        deny_in: vec![],
     };
 
     sandboxes
         .create_pool_with_network(&CreateSandboxPoolRequest {
+            capabilities: None,
             pool: SandboxPoolRequest {
                 image: Some("alpine".to_string()),
                 resources: CreateSandboxResources {
@@ -479,6 +482,8 @@ async fn update_pool_with_network_replaces_policy_without_get() {
                     allow_internet_access: true,
                     allow_out: vec![],
                     deny_out: vec!["198.51.100.0/24".to_string()],
+                    allow_in: vec![],
+                    deny_in: vec![],
                 }),
             },
         )
@@ -497,6 +502,8 @@ async fn update_pool_with_network_replaces_policy_without_get() {
             allow_internet_access: true,
             allow_out: vec![],
             deny_out: vec!["198.51.100.0/24".to_string()],
+            allow_in: vec![],
+            deny_in: vec![],
         })
     );
 }
@@ -600,6 +607,8 @@ fn network_policy_update_wire_shapes() {
             allow_internet_access: false,
             allow_out: vec![],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }))
         .contains(r#""network":{"allow_internet_access":false"#)
     );
@@ -615,6 +624,7 @@ fn network_policy_update_wire_shapes() {
 #[test]
 fn create_pool_wire_round_trips_with_arbitrary_precision() {
     let request = CreateSandboxPoolRequest {
+        capabilities: None,
         pool: SandboxPoolRequest {
             image: Some("alpine".to_string()),
             resources: CreateSandboxResources {
@@ -632,12 +642,15 @@ fn create_pool_wire_round_trips_with_arbitrary_precision() {
             allow_internet_access: false,
             allow_out: vec!["example.com".to_string()],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }),
     };
 
     let encoded = serde_json::to_string(&request).expect("encode create pool");
     let value: serde_json::Value =
         serde_json::from_str(&encoded).expect("decode create pool JSON value");
+    assert!(value.get("capabilities").is_none());
     assert_eq!(value["resources"]["cpus"], serde_json::json!(1.5));
     assert_eq!(value["resources"]["disk_mb"], serde_json::json!(2048));
     assert!(value["resources"].get("ephemeral_disk_mb").is_none());
@@ -686,6 +699,8 @@ async fn update_sandbox_replaces_network_policy() {
                     allow_internet_access: true,
                     allow_out: vec!["example.com".to_string()],
                     deny_out: vec![],
+                    allow_in: vec![],
+                    deny_in: vec![],
                 }),
             },
         )
@@ -773,6 +788,8 @@ fn sandbox_network_policy_update_wire_shapes() {
             allow_internet_access: false,
             allow_out: vec![],
             deny_out: vec![],
+            allow_in: vec![],
+            deny_in: vec![],
         }))
         .contains(r#""network":{"allow_internet_access":false"#)
     );
@@ -823,12 +840,14 @@ fn request_body(request: &str) -> &str {
 
 fn create_request() -> CreateSandboxRequest {
     CreateSandboxRequest {
+        capabilities: None,
         auto_resume: None,
         image: Some("tensorlake/ubuntu-minimal".to_string()),
         resources: CreateSandboxResources::default(),
         timeout_secs: None,
         entrypoint: None,
         network: None,
+        network_membership: None,
         snapshot_id: None,
         allow_unauthenticated_access: None,
         exposed_ports: None,
@@ -871,9 +890,109 @@ async fn create_no_wait_sends_wait_false_and_returns_the_acknowledgement() {
         "POST /v1/namespaces/default/sandboxes HTTP/1.1"
     );
     let body: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert!(body.get("capabilities").is_none());
     assert_eq!(body["wait"], false);
     assert_eq!(body["max_pending_secs"], 1800);
     assert_eq!(body["name"], "coreauto-run-17");
+}
+
+#[tokio::test]
+async fn queued_create_forwards_explicit_capability_arrays() {
+    let (url, server) = scripted_server(vec![
+        (
+            202,
+            r#"{"sandbox_id":"sbx-1","state":"pending","capabilities":["nested-virt","future-capability"]}"#,
+        ),
+        (
+            400,
+            r#"{"message":"capabilities cannot be set with a full snapshot"}"#,
+        ),
+    ])
+    .await;
+    let client = ClientBuilder::new(&url).build().expect("build client");
+    let sandboxes = SandboxesClient::new(client, "default", true);
+
+    let create = serde_json::from_str(
+        r#"{"image":"nested-virt","capabilities":["nested-virt"],"wait":true}"#,
+    )
+    .expect("create payload");
+    let accepted = sandboxes
+        .create_no_wait(&create)
+        .await
+        .expect("queued create is acknowledged");
+    assert_eq!(
+        accepted.capabilities,
+        Some(vec![
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
+        ])
+    );
+    let restore = serde_json::from_str(r#"{"snapshot_id":"snap-1","capabilities":[]}"#)
+        .expect("restore payload");
+    let error = sandboxes
+        .create_no_wait(&restore)
+        .await
+        .expect_err("full snapshot rejects an explicit capability set");
+    assert!(
+        matches!(error, SdkError::ServerError { status, .. } if status == reqwest::StatusCode::BAD_REQUEST),
+        "{error:?}"
+    );
+
+    let requests = server.await.expect("server join");
+    assert_eq!(requests.len(), 2);
+    for (request, expected) in requests
+        .iter()
+        .zip([serde_json::json!(["nested-virt"]), serde_json::json!([])])
+    {
+        let body: serde_json::Value =
+            serde_json::from_str(request_body(request)).expect("HTTP body");
+        assert_eq!(body["wait"], false);
+        assert_eq!(body["capabilities"], expected);
+    }
+}
+
+#[test]
+fn sandbox_capability_responses_map_future_values_to_unknown() {
+    let body = r#"{"id":"sbx-1","namespace":"default","status":"running","resources":{"cpus":1,"memory_mb":512,"disk_mb":1024},"capabilities":["nested-virt","future-cap"]}"#;
+    let info: tensorlake::sandboxes::models::SandboxInfo =
+        serde_json::from_str(body).expect("sandbox info with a future capability");
+    assert_eq!(
+        info.capabilities,
+        Some(vec![
+            SandboxCapability::NestedVirt,
+            SandboxCapability::Unknown
+        ])
+    );
+    let serialized = serde_json::to_value(info).unwrap();
+    assert_eq!(
+        serialized["capabilities"],
+        serde_json::json!(["nested-virt", "unknown"])
+    );
+    assert!("unknown".parse::<SandboxCapability>().is_err());
+    assert!("future-cap".parse::<SandboxCapability>().is_err());
+}
+
+#[tokio::test]
+async fn sandbox_and_pool_create_reject_unknown_capabilities_before_sending() {
+    let client = ClientBuilder::new("http://127.0.0.1:9").build().unwrap();
+    let sandboxes = SandboxesClient::new(client, "default", true);
+    let request = serde_json::from_str(r#"{"image":"test","capabilities":["unknown"]}"#).unwrap();
+    let pool: CreateSandboxPoolRequest = serde_json::from_str(
+        r#"{"image":"test","capabilities":["future-cap"],"resources":{"cpus":1,"memory_mb":512,"disk_mb":1024}}"#,
+    )
+    .unwrap();
+    let errors = [
+        sandboxes.create(&request).await.unwrap_err(),
+        sandboxes.create_and_wait(&request).await.unwrap_err(),
+        sandboxes.create_no_wait(&request).await.unwrap_err(),
+        sandboxes.create_pool_with_network(&pool).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, SdkError::ClientError(ref message) if message.contains("unknown cannot be requested")),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -889,6 +1008,7 @@ async fn blocking_create_omits_wait_and_an_unset_bound() {
     sandboxes.create(&request).await.expect("create");
     let requests = server.await.expect("server join");
     let body = request_body(&requests[0]);
+    assert!(!body.contains("\"capabilities\""), "{body}");
     assert!(!body.contains("\"wait\""), "{body}");
     assert!(!body.contains("max_pending_secs"), "{body}");
     assert!(!body.contains("allow_unauthenticated_access"), "{body}");
@@ -2558,4 +2678,113 @@ async fn auto_resume_unnamed_rejection_preserves_server_error() {
         );
     }
     assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn network_lifecycle_uses_project_or_namespaced_routes() {
+    const SUMMARY: &str = r#"{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}"#;
+    const LIST: &str = r#"{"networks":[{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":0,"vni":10,"created_at_ms":123}]}"#;
+    const DETAILS: &str = r#"{"id":"build-net","namespace":"local","cidr":"10.42.0.0/24","members":1,"vni":10,"created_at_ms":123,"members_list":[{"sandbox_id":"sbx-1","address":"10.42.0.10"}]}"#;
+    for namespaced in [false, true] {
+        let (url, server) =
+            scripted_server(vec![(201, SUMMARY), (200, LIST), (200, DETAILS), (204, "")]).await;
+        let client = SandboxesClient::new(
+            ClientBuilder::new(&url).build().unwrap(),
+            "local",
+            namespaced,
+        );
+        let request = CreateNetworkRequest {
+            id: Some("build-net".into()),
+            cidr: Some("10.42.0.0/24".into()),
+        };
+        let network = client.create_network(&request).await.unwrap();
+        assert_eq!(client.list_networks().await.unwrap().networks[0], *network);
+        let details = client.get_network(&network.id).await.unwrap();
+        assert_eq!(details.members_list[0].address, "10.42.0.10");
+        assert_eq!(details.members_list[0].sandbox_id, "sbx-1");
+        client.delete_network(&network.id).await.unwrap();
+        let requests = server.await.unwrap();
+        let base = if namespaced {
+            "/v1/namespaces/local/networks"
+        } else {
+            "/networks"
+        };
+        assert_eq!(request_line(&requests[0]), format!("POST {base} HTTP/1.1"));
+        assert_eq!(
+            serde_json::from_str::<CreateNetworkRequest>(request_body(&requests[0])).unwrap(),
+            request
+        );
+        assert_eq!(request_line(&requests[1]), format!("GET {base} HTTP/1.1"));
+        assert_eq!(
+            request_line(&requests[2]),
+            format!("GET {base}/build-net HTTP/1.1")
+        );
+        assert_eq!(
+            request_line(&requests[3]),
+            format!("DELETE {base}/build-net HTTP/1.1")
+        );
+    }
+}
+
+#[tokio::test]
+async fn network_generation_and_delete_conflict() {
+    let (url, server) = scripted_server(vec![
+        (201,r#"{"id":"net-1","namespace":"local","cidr":"10.0.0.0/24","members":0,"vni":1,"created_at_ms":123}"#),
+        (409,r#"{"message":"network has members"}"#),
+    ]).await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    let network = client
+        .create_network(&CreateNetworkRequest::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.delete_network("..").await,
+        Err(SdkError::ClientError(_))
+    ));
+    let err = client.delete_network(&network.id).await.unwrap_err();
+    assert!(err.to_string().contains("409"), "{err}");
+    assert_eq!(request_body(&server.await.unwrap()[0]), "{}");
+}
+
+#[tokio::test]
+async fn membership_is_independent_of_firewall_on_create_and_update() {
+    const RESPONSE: &str = r#"{"id":"sbx-1","namespace":"local","status":"running","resources":{"cpus":1.0,"memory_mb":512,"disk_mb":1024},"virtual_ip":"100.64.0.19","network":{"network":"build-net","address":"10.42.0.10","cidr":"10.42.0.0/24"},"network_policy":{"allow_in":["100.64.0.18"],"deny_in":["10.42.0.1"]}}"#;
+    let (url, server) = scripted_server(vec![
+        (200, r#"{"sandbox_id":"sbx-1","status":"running"}"#),
+        (200, RESPONSE),
+    ])
+    .await;
+    let client = SandboxesClient::new(ClientBuilder::new(&url).build().unwrap(), "local", false);
+    let firewall = NetworkConfig {
+        allow_internet_access: true,
+        allow_out: vec![],
+        deny_out: vec![],
+        allow_in: vec!["100.64.0.18".into()],
+        deny_in: vec!["10.42.0.1".into()],
+    };
+    let mut request = create_request();
+    request.network_membership = Some(NetworkMembership {
+        network: "build-net".into(),
+        address: None,
+    });
+    request.network = Some(firewall.clone());
+    client.create(&request).await.unwrap();
+    let update = UpdateSandboxRequest {
+        name: None,
+        auto_resume: None,
+        resources: None,
+        exposed_ports: None,
+        allow_unauthenticated_access: None,
+        network: NetworkPolicyUpdate::Set(firewall.clone()),
+    };
+    let info = client.update("sbx-1", &update).await.unwrap();
+    assert_eq!(info.network_policy.as_ref(), Some(&firewall));
+    assert_eq!(info.network.as_ref().unwrap().address, "10.42.0.10");
+    let requests = server.await.unwrap();
+    assert!(request_body(&requests[0]).contains(r#""network_membership":{"network":"build-net"}"#));
+    assert!(!request_body(&requests[1]).contains("network_membership"));
+    for req in &requests {
+        assert!(request_body(req).contains(r#""allow_in":["100.64.0.18"]"#));
+        assert!(request_body(req).contains(r#""deny_in":["10.42.0.1"]"#));
+    }
 }

@@ -1,85 +1,48 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearCloudStub, installCloudStub as mockFetch } from "./cloud-stub.js";
 import { APIClient } from "../src/api-client.js";
-import { createFileSystem } from "../src/file-system.js";
-import {
-  RequestExecutionError,
-  RequestFailedError,
-  RequestNotFinishedError,
-} from "../src/errors.js";
+import { createFileSystem, deleteFileSystem, listFileSystems } from "../src/file-system.js";
+import { withFilesystemClient } from "../src/filesystem.js";
+import { closeNativeHandle } from "../src/native-worker-protocol.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 describe("APIClient", () => {
 
   afterEach(() => {
     clearNativeStub();
-    clearCloudStub();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
-  it("throws RequestNotFinishedError when output is requested too early", async () => {
-    mockFetch(() =>
-      new Response(
-        JSON.stringify({
-          id: "req-1",
-          outcome: null,
-          applicationVersion: "v1",
-          createdAt: 1700000000,
-        }),
-        { status: 200 },
-      ),
-    );
-
-    const client = new APIClient({ apiUrl: "http://localhost:8900" });
-    await expect(client.requestOutput("app", "req-1")).rejects.toThrow(
-      RequestNotFinishedError,
-    );
-    client.close();
+  it("releases temporary transports on success, validation and native failure", async () => {
+    vi.stubEnv("TENSORLAKE_API_KEY", "test");
+    const release = vi.fn();
+    const stub = installNativeStub({ repository: { [closeNativeHandle]: release } });
+    const client = new APIClient();
+    await client.createFileSystem("a");
+    await client.listFileSystems();
+    await client.deleteFileSystem("a");
+    await createFileSystem("b");
+    await listFileSystems();
+    await deleteFileSystem("b");
+    expect(release).toHaveBeenCalledTimes(6);
+    await expect(client.createFileSystem("")).rejects.toThrow("empty");
+    stub.repository.listFilesystems.mockRejectedValueOnce(new Error("denied"));
+    await expect(listFileSystems()).rejects.toThrow("denied");
+    expect(release).toHaveBeenCalledTimes(8);
   });
 
-  it("throws RequestExecutionError when request metadata includes requestError", async () => {
-    mockFetch(() =>
-      new Response(
-        JSON.stringify({
-          id: "req-1",
-          outcome: { failure: "request_error" },
-          applicationVersion: "v1",
-          createdAt: 1700000000,
-          requestError: {
-            functionName: "main",
-            message: "bad input",
-          },
-        }),
-        { status: 200 },
-      ),
-    );
-
-    const client = new APIClient({ apiUrl: "http://localhost:8900" });
-    await expect(client.requestOutput("app", "req-1")).rejects.toThrow(
-      RequestExecutionError,
-    );
-    client.close();
-  });
-
-  it("throws RequestFailedError when the request failed without requestError details", async () => {
-    mockFetch(() =>
-      new Response(
-        JSON.stringify({
-          id: "req-1",
-          outcome: { failure: "internal_error" },
-          applicationVersion: "v1",
-          createdAt: 1700000000,
-        }),
-        { status: 200 },
-      ),
-    );
-
-    const client = new APIClient({ apiUrl: "http://localhost:8900" });
-    await expect(client.requestOutput("app", "req-1")).rejects.toThrow(
-      RequestFailedError,
-    );
-    client.close();
+  it("lets a returned filesystem outlive a temporary client", async () => {
+    const release = vi.fn();
+    const stub = installNativeStub({
+      repository: {
+        [closeNativeHandle]: release,
+        listFilesystemSnapshots: vi.fn(async () => ({ traceId: "trace", json: '{"snapshots":[]}' })),
+      },
+    });
+    const filesystem = await withFilesystemClient({ apiKey: "test" }, client => client.create("a"));
+    expect(release).not.toHaveBeenCalled();
+    await filesystem.listSnapshots();
+    expect(stub.repository.listFilesystemSnapshots).toHaveBeenCalledWith("a");
   });
 
   it("creates a file system through Artifact Storage with only an API key", async () => {

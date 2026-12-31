@@ -84,7 +84,7 @@ describe("native package metadata", () => {
         name: target.name,
         version: rootPackage.version,
         main: "tensorlake-node.node",
-        files: ["tensorlake-node.node"],
+        files: ["tensorlake-node.node", "THIRD_PARTY_NOTICES.txt"],
         os: [target.platform],
         cpu: [target.arch],
         preferUnplugged: true,
@@ -110,7 +110,7 @@ describe("native package metadata", () => {
       version: rootPackage.version,
       dependencies: { [rootPackage.name]: rootPackage.version },
     });
-    expect(Object.keys(wrapper.exports)).toEqual([".", "./applications"]);
+    expect(Object.keys(wrapper.exports)).toEqual(["."]);
     expect(wrapper.bin).toBeUndefined();
   });
 

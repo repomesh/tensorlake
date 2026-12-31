@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from tensorlake._tracing import USER_AGENT, Traced, TracedIterator
 
 from . import _defaults
+from ._handle import _fork_lifecycle_client, _lifecycle_operation
 from ._resize import resize_resources, validate_resize_wait
 from .exceptions import (
     PoolInUseError,
@@ -32,6 +33,7 @@ from .models import (
     ClaimSandboxRequest,
     ClearNetworkPolicy,
     CopySandboxResponse,
+    CreateNetworkRequest,
     CreateSandboxPoolResponse,
     CreateSandboxRequest,
     CreateSandboxResources,
@@ -41,12 +43,17 @@ from .models import (
     GpuModel,
     GpuRequest,
     ListArchivedSandboxesResponse,
+    ListNetworksResponse,
     ListSandboxesResponse,
     ListSandboxPoolsResponse,
     ListSnapshotsResponse,
     NetworkConfig,
+    NetworkDetails,
+    NetworkInfo,
+    NetworkMembership,
     PendingSandbox,
     ResizeErrorReason,
+    SandboxCapability,
     SandboxInfo,
     SandboxLogLevel,
     SandboxLogsResponse,
@@ -291,10 +298,14 @@ def _build_create_request(
     file_systems: list[FileSystemMount] | None,
     gpu: GpuRequest | None,
     max_pending_secs: int | None,
+    capabilities: list[SandboxCapability] | None = None,
     wait: bool | None = None,
     auto_resume: bool | None = None,
     allow_unauthenticated_access: bool | None = None,
     exposed_ports: list[int] | None = None,
+    network_membership: NetworkMembership | None = None,
+    allow_in: list[str] | None = None,
+    deny_in: list[str] | None = None,
 ) -> CreateSandboxRequest:
     """Validate create arguments and build the wire request. Shared by the
     sync and async clients so both send byte-identical bodies. ``wait`` is
@@ -308,11 +319,19 @@ def _build_create_request(
     ):
         raise SandboxError("max_pending_secs must be a non-negative integer")
     network = None
-    if not allow_internet_access or allow_out is not None or deny_out is not None:
+    if (
+        not allow_internet_access
+        or allow_out is not None
+        or deny_out is not None
+        or allow_in is not None
+        or deny_in is not None
+    ):
         network = NetworkConfig(
             allow_internet_access=allow_internet_access,
             allow_out=allow_out or [],
             deny_out=deny_out or [],
+            allow_in=allow_in or [],
+            deny_in=deny_in or [],
         )
 
     # A memory snapshot can only be restored with its original resources.
@@ -336,6 +355,7 @@ def _build_create_request(
         timeout_secs=timeout_secs,
         entrypoint=entrypoint,
         network=network,
+        network_membership=network_membership,
         snapshot_id=snapshot_id,
         allow_unauthenticated_access=allow_unauthenticated_access,
         exposed_ports=(
@@ -345,6 +365,7 @@ def _build_create_request(
         file_systems=file_systems,
         wait=False if wait is False else None,
         max_pending_secs=max_pending_secs,
+        capabilities=capabilities,
         auto_resume=auto_resume,
     )
 
@@ -386,6 +407,9 @@ class SandboxClient:
         max_retries: int = _defaults.MAX_RETRIES,
         retry_backoff_sec: float = _defaults.RETRY_BACKOFF_SEC,
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
         _internal: bool = False,
     ):
         if not _internal:
@@ -394,21 +418,38 @@ class SandboxClient:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        normalized_api_key = (
+            api_key.strip() or None if isinstance(api_key, str) else None
+        )
         self._api_url: str = api_url
-        self._api_key: str | None = api_key
+        self._api_key: str | None = normalized_api_key
         self._organization_id: str | None = organization_id
         self._project_id: str | None = project_id
         self._namespace: str | None = namespace
         self._max_retries = max_retries
         self._retry_backoff_sec = retry_backoff_sec
         self._request_timeout = request_timeout
+        self._client_options = dict(
+            api_url=api_url,
+            api_key=normalized_api_key,
+            organization_id=organization_id,
+            project_id=project_id,
+            namespace=namespace,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+            request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
+            _internal=True,
+        )
         if not _RUST_SANDBOX_CLIENT_AVAILABLE:
             raise SandboxError(
                 "Rust Cloud SDK sandbox client is required but unavailable. "
                 "Build/install it with `make build_rust_py_client`."
             )
 
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "api_url": self._api_url,
             "api_key": self._api_key,
             "organization_id": self._organization_id,
@@ -417,6 +458,12 @@ class SandboxClient:
             "user_agent": USER_AGENT,
             "request_timeout_sec": self._request_timeout,
         }
+        if oidc_token is not None:
+            kwargs["oidc_token"] = oidc_token
+        if oidc_policy_id is not None:
+            kwargs["oidc_policy_id"] = oidc_policy_id
+        if oidc_audience is not None:
+            kwargs["oidc_audience"] = oidc_audience
         try:
             try:
                 self._rust_client = RustCloudSandboxClient(**kwargs)
@@ -436,6 +483,9 @@ class SandboxClient:
         project_id: str | None = None,
         api_url: str = "https://api.tensorlake.ai",
         request_timeout: float = _defaults.DEFAULT_HTTP_TIMEOUT_SEC,
+        oidc_token: str | None = None,
+        oidc_policy_id: str | None = None,
+        oidc_audience: str | None = None,
     ) -> "SandboxClient":
         """Create a client for the Tensorlake cloud platform.
 
@@ -449,6 +499,9 @@ class SandboxClient:
             organization_id: Optional explicit organization header override
             project_id: Optional explicit project header override
             api_url: Cloud API URL override
+            oidc_token: Optional external OIDC JWT to exchange for a short-lived workload token
+            oidc_policy_id: Optional OIDC trust policy ID (``oidc_pol_...``)
+            oidc_audience: Optional OIDC audience override for ambient token requests
         """
         return cls(
             api_url=api_url,
@@ -456,6 +509,9 @@ class SandboxClient:
             organization_id=organization_id,
             project_id=project_id,
             request_timeout=request_timeout,
+            oidc_token=oidc_token,
+            oidc_policy_id=oidc_policy_id,
+            oidc_audience=oidc_audience,
         )
 
     @classmethod
@@ -524,15 +580,7 @@ class SandboxClient:
         if request_timeout == self._request_timeout:
             return self
         return SandboxClient(
-            api_url=self._api_url,
-            api_key=self._api_key,
-            organization_id=self._organization_id,
-            project_id=self._project_id,
-            namespace=self._namespace,
-            max_retries=self._max_retries,
-            retry_backoff_sec=self._retry_backoff_sec,
-            request_timeout=request_timeout,
-            _internal=True,
+            **{**self._client_options, "request_timeout": request_timeout}
         )
 
     @overload
@@ -554,11 +602,15 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: Literal[True] = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> Traced[CreateSandboxResponse]: ...
 
     @overload
@@ -580,11 +632,15 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         *,
         wait: Literal[False],
         auto_resume: bool | None = None,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> PendingSandbox: ...
 
     def create(
@@ -605,11 +661,15 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         wait: bool = True,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Traced[CreateSandboxResponse] | PendingSandbox":
         """Create a new standalone sandbox.
 
@@ -644,16 +704,16 @@ class SandboxClient:
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Timeout in seconds (optional)
             entrypoint: Custom entrypoint command (optional)
-            allow_internet_access: A simple switch while *allow_out* is
-                empty: True (the default) allows all outbound traffic
-                except *deny_out* matches; False blocks all egress,
-                including DNS. A non-empty *allow_out* is default-deny in
-                both modes; the flag then only controls whether the
-                sandbox's DNS resolver is implicitly allowed (True) or
-                must itself be listed in *allow_out* (False).
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow: IPs, CIDRs, or hostnames
                 (e.g. ``["8.8.8.8", "10.0.0.0/8", "api.example.com"]``).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
                 Overridden by any matching *deny_out* entry.
             deny_out: Destinations to deny: IPs, CIDRs, or hostnames
                 (e.g. ``["192.168.1.0/24"]``). Takes precedence over
@@ -710,6 +770,9 @@ class SandboxClient:
                 allow_internet_access=allow_internet_access,
                 allow_out=allow_out,
                 deny_out=deny_out,
+                allow_in=allow_in,
+                deny_in=deny_in,
+                network_membership=network_membership,
                 snapshot_id=snapshot_id,
                 allow_unauthenticated_access=allow_unauthenticated_access,
                 exposed_ports=exposed_ports,
@@ -717,6 +780,7 @@ class SandboxClient:
                 file_systems=file_systems,
                 gpu=gpu,
                 max_pending_secs=max_pending_secs,
+                capabilities=capabilities,
                 auto_resume=auto_resume,
             )
         request_model = _build_create_request(
@@ -731,6 +795,9 @@ class SandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -738,6 +805,7 @@ class SandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
         )
         try:
@@ -770,6 +838,7 @@ class SandboxClient:
             trace_id, CreateSandboxResponse.model_validate_json(response_json)
         )
 
+    @_lifecycle_operation
     def _request_pending(
         self,
         image: str | None = None,
@@ -788,6 +857,7 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         proxy_url: str | None = None,
         request_timeout: float | None = None,
         owns_sandbox: bool = False,
@@ -795,6 +865,9 @@ class SandboxClient:
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> PendingSandbox:
         """Send the create with ``wait=False`` and return the pending handle,
         bound to this client so ``ready()`` / ``status()`` work."""
@@ -810,6 +883,9 @@ class SandboxClient:
             allow_internet_access=allow_internet_access,
             allow_out=allow_out,
             deny_out=deny_out,
+            allow_in=allow_in,
+            deny_in=deny_in,
+            network_membership=network_membership,
             snapshot_id=snapshot_id,
             allow_unauthenticated_access=allow_unauthenticated_access,
             exposed_ports=exposed_ports,
@@ -817,6 +893,7 @@ class SandboxClient:
             file_systems=file_systems,
             gpu=gpu,
             max_pending_secs=max_pending_secs,
+            capabilities=capabilities,
             auto_resume=auto_resume,
             wait=False,
         )
@@ -831,7 +908,7 @@ class SandboxClient:
         pending = PendingSandbox.model_validate_json(response_json)
         pending.trace_id = trace_id
         return pending._bind(
-            self,
+            _fork_lifecycle_client(self),
             proxy_url=proxy_url,
             request_timeout=request_timeout,
             requested_name=name,
@@ -905,7 +982,6 @@ class SandboxClient:
             )
             sandbox._sandbox_id = sandbox_id
             sandbox._owns_sandbox = owns_sandbox
-            sandbox._lifecycle_client = self
             sandbox._trace_id = trace_id or observed.trace_id
             sandbox._cached_info = observed.value
             if observed.name is None and requested_name is not None:
@@ -972,6 +1048,7 @@ class SandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def copy(
         self,
         sandbox_id: str,
@@ -1018,6 +1095,9 @@ class SandboxClient:
             if _rust_status_code(e) == 404:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
+        finally:
+            if client is not self:
+                client.close()
 
     def get(self, sandbox_id: str) -> Traced[SandboxInfo]:
         """Get information about a sandbox.
@@ -1176,7 +1256,7 @@ class SandboxClient:
                 cannot be combined with resource resizing.
             exposed_ports: User ports routable through the sandbox proxy.
                 Port 9501 is reserved for sandbox management.
-            network: Egress network policy. Omit to leave it unchanged, pass a
+            network: Ingress and egress firewall policy. Omit to leave it unchanged, pass a
                 NetworkConfig to replace it atomically, or CLEAR_NETWORK_POLICY
                 to restore unrestricted egress. Unresolvable destinations
                 reject the update and leave the previous policy enforced.
@@ -1308,6 +1388,7 @@ class SandboxClient:
         )
         return Traced(traced.trace_id, port_access)
 
+    @_lifecycle_operation
     def expose_ports(
         self,
         sandbox_id: str,
@@ -1334,6 +1415,7 @@ class SandboxClient:
             exposed_ports=desired_ports,
         )
 
+    @_lifecycle_operation
     def unexpose_ports(self, sandbox_id: str, ports: list[int]) -> Traced[SandboxInfo]:
         """Remove one or more user ports from the sandbox proxy allowlist."""
         current = self.get_port_access(sandbox_id)
@@ -1418,6 +1500,7 @@ class SandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def suspend(
         self,
         sandbox_id: str,
@@ -1461,6 +1544,7 @@ class SandboxClient:
             poll_interval,
         )
 
+    @_lifecycle_operation
     def resume(
         self,
         sandbox_id: str,
@@ -1695,6 +1779,44 @@ class SandboxClient:
                 raise SandboxNotFoundError(sandbox_id) from None
             _raise_as_sandbox_error(e)
 
+    def create_network(
+        self, id: str | None = None, *, cidr: str | None = None
+    ) -> Traced[NetworkInfo]:
+        """Create a private network. Omit the ID or range to let Tensorlake assign it."""
+        request = CreateNetworkRequest(id=id, cidr=cidr)
+        try:
+            trace_id, response = self._rust_client.create_network(
+                request.model_dump_json(exclude_none=True)
+            )
+            return Traced(trace_id, NetworkInfo.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def list_networks(self) -> TracedIterator[NetworkInfo]:
+        """List private networks in the project."""
+        try:
+            trace_id, response = self._rust_client.list_networks_json()
+            data = ListNetworksResponse.model_validate_json(response)
+            return TracedIterator(trace_id, data.networks)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def get_network(self, network_id: str) -> Traced[NetworkDetails]:
+        """Get the network and the private address of each member."""
+        try:
+            trace_id, response = self._rust_client.get_network_json(network_id)
+            return Traced(trace_id, NetworkDetails.model_validate_json(response))
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
+    def delete_network(self, network_id: str) -> Traced[None]:
+        """Delete an empty private network."""
+        try:
+            trace_id = self._rust_client.delete_network(network_id)
+            return Traced(trace_id, None)
+        except Exception as e:
+            _raise_as_sandbox_error(e)
+
     def get_snapshot(self, snapshot_id: str) -> Traced[SnapshotInfo]:
         """Get information about a snapshot.
 
@@ -1774,6 +1896,7 @@ class SandboxClient:
         except Exception as e:
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def snapshot_and_wait(
         self,
         sandbox_id: str,
@@ -1842,6 +1965,7 @@ class SandboxClient:
         gpus: int | None = None,
         gpu_model: GpuModel | str | None = None,
         gpu: GpuRequest | None = None,
+        capabilities: list[SandboxCapability] | None = None,
     ) -> Traced[CreateSandboxPoolResponse]:
         """Create a new sandbox pool.
 
@@ -1877,6 +2001,7 @@ class SandboxClient:
             )
 
         request_model = SandboxPoolRequest(
+            capabilities=capabilities,
             image=image,
             resources=CreateSandboxResources(
                 cpus=cpus,
@@ -2049,6 +2174,7 @@ class SandboxClient:
                 raise SandboxConnectionError(message) from None
             _raise_as_sandbox_error(e)
 
+    @_lifecycle_operation
     def connect(
         self,
         identifier: str | None = None,
@@ -2162,7 +2288,7 @@ class SandboxClient:
             _proxy_rust_client=proxy_rust_client,
             _explicit_proxy_url=explicit_proxy_url,
         )
-        sandbox._lifecycle_client = self
+        sandbox._lifecycle_client = _fork_lifecycle_client(self)
         if info is not None:
             sandbox._sandbox_id = info.sandbox_id
             sandbox._trace_id = info.trace_id
@@ -2171,6 +2297,7 @@ class SandboxClient:
             sandbox._cached_info = cached_info
         return sandbox
 
+    @_lifecycle_operation
     def create_and_connect(
         self,
         image: str | None = None,
@@ -2193,12 +2320,16 @@ class SandboxClient:
         file_systems: list[FileSystemMount] | None = None,
         gpu: GpuRequest | None = None,
         max_pending_secs: int | None = None,
+        capabilities: list[SandboxCapability] | None = None,
         cancel_on_timeout: bool = False,
         poll_interval: float = DEFAULT_WAIT_POLL_INTERVAL_SEC,
         auto_resume: bool | None = None,
         *,
         allow_unauthenticated_access: bool | None = None,
         exposed_ports: list[int] | None = None,
+        network_membership: NetworkMembership | None = None,
+        allow_in: list[str] | None = None,
+        deny_in: list[str] | None = None,
     ) -> "Sandbox":
         """Create a sandbox, wait for it to start, and return a connected Sandbox.
 
@@ -2234,16 +2365,16 @@ class SandboxClient:
                 ``gpus`` or ``gpu_model``.
             timeout_secs: Timeout in seconds (optional)
             entrypoint: Custom entrypoint command (optional)
-            allow_internet_access: A simple switch while *allow_out* is
-                empty: True (the default) allows all outbound traffic
-                except *deny_out* matches; False blocks all egress,
-                including DNS. A non-empty *allow_out* is default-deny in
-                both modes; the flag then only controls whether the
-                sandbox's DNS resolver is implicitly allowed (True) or
-                must itself be listed in *allow_out* (False).
+            allow_internet_access: Allow internet access by default. Set False
+                to block internet access, including DNS, except for explicit
+                destinations in allow_out. Private network access is separate.
+            network_membership: Private network and optional pinned address.
+            allow_in: Peer IPv4 addresses or ranges allowed to connect.
+            deny_in: Source IPv4 addresses or ranges to block.
             allow_out: Destinations to allow: IPs, CIDRs, or hostnames
                 (e.g. ``["8.8.8.8", "10.0.0.0/8", "api.example.com"]``).
-                When non-empty, all unlisted destinations are blocked.
+                Listing internet destinations restricts access to them and DNS.
+                Peer virtual IPs alone leave internet access unchanged.
                 Overridden by any matching *deny_out* entry.
             deny_out: Destinations to deny: IPs, CIDRs, or hostnames
                 (e.g. ``["192.168.1.0/24"]``). Takes precedence over
@@ -2290,6 +2421,14 @@ class SandboxClient:
             SandboxConnectionError: If the server is unreachable
         """
         if pool_id is not None and (
+            network_membership is not None
+            or allow_in is not None
+            or deny_in is not None
+        ):
+            raise SandboxError(
+                "Network membership and inbound rules cannot be set when claiming a pool sandbox"
+            )
+        if pool_id is not None and (
             allow_unauthenticated_access is not None or exposed_ports is not None
         ):
             raise SandboxError(
@@ -2306,87 +2445,100 @@ class SandboxClient:
             )
         )
         request_client = self._with_request_timeout(wait_timeout)
-        deadline = time.monotonic() + wait_timeout
+        try:
+            deadline = time.monotonic() + wait_timeout
 
-        # claim() never sends `name` to the server, so only the create() path
-        # may fall back to the requested name when caching info locally.
-        if pool_id is not None and auto_resume is not None:
-            raise SandboxError("auto_resume cannot be set when claiming from a pool")
-        requested_name = None if pool_id is not None else name
-        if pool_id is not None:
-            result = request_client.claim(pool_id, file_systems=file_systems)
-        else:
-            # The server waits on its own state changes and answers as soon
-            # as the sandbox runs, fails, or the request timeout (less a
-            # response grace) runs out. A timed-out sandbox stays queued.
-            result = request_client._create_and_wait(
-                image=image,
-                cpus=cpus,
-                memory_mb=memory_mb,
-                disk_mb=disk_mb,
-                gpus=gpus,
-                gpu_model=gpu_model,
-                timeout_secs=timeout_secs,
-                entrypoint=entrypoint,
-                allow_internet_access=allow_internet_access,
-                allow_out=allow_out,
-                deny_out=deny_out,
-                snapshot_id=snapshot_id,
-                allow_unauthenticated_access=allow_unauthenticated_access,
-                exposed_ports=exposed_ports,
-                name=name,
-                file_systems=file_systems,
-                gpu=gpu,
-                max_pending_secs=max_pending_secs,
-                auto_resume=auto_resume,
+            # claim() never sends `name` to the server, so only the create() path
+            # may fall back to the requested name when caching info locally.
+            if pool_id is not None and capabilities is not None:
+                raise SandboxError(
+                    "capabilities cannot be set when claiming from a pool"
+                )
+            if pool_id is not None and auto_resume is not None:
+                raise SandboxError(
+                    "auto_resume cannot be set when claiming from a pool"
+                )
+            requested_name = None if pool_id is not None else name
+            if pool_id is not None:
+                result = request_client.claim(pool_id, file_systems=file_systems)
+            else:
+                # The server waits on its own state changes and answers as soon
+                # as the sandbox runs, fails, or the request timeout (less a
+                # response grace) runs out. A timed-out sandbox stays queued.
+                result = request_client._create_and_wait(
+                    image=image,
+                    cpus=cpus,
+                    memory_mb=memory_mb,
+                    disk_mb=disk_mb,
+                    gpus=gpus,
+                    gpu_model=gpu_model,
+                    timeout_secs=timeout_secs,
+                    entrypoint=entrypoint,
+                    allow_internet_access=allow_internet_access,
+                    allow_out=allow_out,
+                    deny_out=deny_out,
+                    allow_in=allow_in,
+                    deny_in=deny_in,
+                    network_membership=network_membership,
+                    snapshot_id=snapshot_id,
+                    allow_unauthenticated_access=allow_unauthenticated_access,
+                    exposed_ports=exposed_ports,
+                    name=name,
+                    file_systems=file_systems,
+                    gpu=gpu,
+                    max_pending_secs=max_pending_secs,
+                    capabilities=capabilities,
+                    auto_resume=auto_resume,
+                )
+            if result.status == SandboxStatus.RUNNING:
+                sandbox = request_client.connect(
+                    result.sandbox_id,
+                    proxy_url=proxy_url,
+                    routing_hint=result.routing_hint,
+                    request_timeout=wait_timeout,
+                    _routing_info=result,
+                )
+                sandbox._sandbox_id = result.sandbox_id
+                sandbox._owns_sandbox = True
+                sandbox._trace_id = result.trace_id
+                sandbox._cached_info = SandboxInfo.model_construct(
+                    sandbox_id=result.sandbox_id,
+                    status=result.status,
+                    ingress_endpoint=result.ingress_endpoint,
+                    sandbox_url=result.sandbox_url,
+                    name=result.name or requested_name,
+                )
+                return sandbox
+            if result.status in (
+                SandboxStatus.SUSPENDED,
+                SandboxStatus.TERMINATED,
+                SandboxStatus.FAILED,
+            ):
+                raise _startup_failure(
+                    result.sandbox_id,
+                    result.status,
+                    error_details=result.error_details,
+                    termination_reason=result.termination_reason or result.reason,
+                )
+            sandbox_id = result.sandbox_id
+            trace_id = result.trace_id
+
+            # A `timeout` answer: the sandbox exists and keeps its place in the
+            # queue. Poll it with whatever budget is left (a zero budget observes
+            # its state once without sleeping).
+            observed = request_client._wait_for_sandbox(
+                sandbox_id, _remaining_budget(deadline), poll_interval
             )
-        if result.status == SandboxStatus.RUNNING:
-            sandbox = request_client.connect(
-                result.sandbox_id,
+            return request_client._settle_wait(
+                observed,
+                budget=wait_timeout,
                 proxy_url=proxy_url,
-                routing_hint=result.routing_hint,
                 request_timeout=wait_timeout,
-                _routing_info=result,
+                cancel_on_timeout=cancel_on_timeout,
+                requested_name=requested_name,
+                owns_sandbox=True,
+                trace_id=trace_id,
             )
-            sandbox._sandbox_id = result.sandbox_id
-            sandbox._owns_sandbox = True
-            sandbox._lifecycle_client = request_client
-            sandbox._trace_id = result.trace_id
-            sandbox._cached_info = SandboxInfo.model_construct(
-                sandbox_id=result.sandbox_id,
-                status=result.status,
-                ingress_endpoint=result.ingress_endpoint,
-                sandbox_url=result.sandbox_url,
-                name=result.name or requested_name,
-            )
-            return sandbox
-        if result.status in (
-            SandboxStatus.SUSPENDED,
-            SandboxStatus.TERMINATED,
-            SandboxStatus.FAILED,
-        ):
-            raise _startup_failure(
-                result.sandbox_id,
-                result.status,
-                error_details=result.error_details,
-                termination_reason=result.termination_reason or result.reason,
-            )
-        sandbox_id = result.sandbox_id
-        trace_id = result.trace_id
-
-        # A `timeout` answer: the sandbox exists and keeps its place in the
-        # queue. Poll it with whatever budget is left (a zero budget observes
-        # its state once without sleeping).
-        observed = request_client._wait_for_sandbox(
-            sandbox_id, _remaining_budget(deadline), poll_interval
-        )
-        return request_client._settle_wait(
-            observed,
-            budget=wait_timeout,
-            proxy_url=proxy_url,
-            request_timeout=wait_timeout,
-            cancel_on_timeout=cancel_on_timeout,
-            requested_name=requested_name,
-            owns_sandbox=True,
-            trace_id=trace_id,
-        )
+        finally:
+            if request_client is not self:
+                request_client.close()

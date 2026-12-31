@@ -6,11 +6,6 @@
 
 use thiserror::Error;
 
-use crate::{
-    applications::error::ApplicationsError, images::error::ImagesError,
-    secrets::error::SecretsError,
-};
-
 /// The main error type for the Tensorlake Cloud SDK.
 ///
 /// This enum encompasses all possible errors that can occur when using the SDK,
@@ -25,9 +20,6 @@ pub enum SdkError {
     /// A resize failed or could not be observed to completion.
     #[error(transparent)]
     SandboxResize(#[from] Box<crate::sandboxes::resize::SandboxResizeError>),
-    /// Errors specific to the Applications client
-    #[error(transparent)]
-    Applications(#[from] ApplicationsError),
 
     /// Authentication error (HTTP 401)
     #[error("Authentication failed: {0}")]
@@ -43,11 +35,7 @@ pub enum SdkError {
 
     /// Reqwest middleware errors
     #[error(transparent)]
-    Middleware(#[from] reqwest_middleware::Error),
-
-    /// Errors specific to the Images client
-    #[error(transparent)]
-    Images(#[from] ImagesError),
+    Middleware(reqwest_middleware::Error),
 
     /// Invalid header value during client initialization
     #[error("Invalid header value: {0}")]
@@ -68,10 +56,6 @@ pub enum SdkError {
     /// JSON serialization/deserialization errors
     #[error(transparent)]
     JsonWithError(#[from] serde_path_to_error::Error<serde_json::Error>),
-
-    /// Errors specific to the Secrets client
-    #[error(transparent)]
-    Secrets(#[from] SecretsError),
 
     /// Server returned an error status
     #[error("Server error: {status} - {message}")]
@@ -138,6 +122,18 @@ pub enum TransportFailure {
     /// The request was sent, but its response, or the next part of a streamed
     /// response, did not arrive within the deadline.
     Timeout,
+}
+
+impl From<reqwest_middleware::Error> for SdkError {
+    fn from(error: reqwest_middleware::Error) -> Self {
+        match error {
+            reqwest_middleware::Error::Middleware(inner) => match inner.downcast::<SdkError>() {
+                Ok(sdk_err) => sdk_err,
+                Err(other) => Self::Middleware(reqwest_middleware::Error::Middleware(other)),
+            },
+            other => Self::Middleware(other),
+        }
+    }
 }
 
 impl SdkError {

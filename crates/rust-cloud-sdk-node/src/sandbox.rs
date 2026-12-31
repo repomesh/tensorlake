@@ -21,24 +21,24 @@ use std::time::{Duration, Instant};
 use tensorlake::sandboxes::resize::ResizeOptions;
 use tokio::sync::OnceCell;
 
-use napi::bindgen_prelude::{Buffer, Either, Promise};
-use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction};
-use napi::{Env, JsFunction, JsObject};
+use napi::bindgen_prelude::{Buffer, Either, Function, Promise, PromiseRaw};
+use napi::threadsafe_function::ThreadsafeFunction;
+use napi::{Env, Status};
 use napi_derive::napi;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use tensorlake::sandboxes::models::{
-    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateSandboxPoolRequest,
-    CreateSandboxRequest, GetSandboxLogsRequest, ListArchivedSandboxesParams, SnapshotType,
-    UpdateSandboxPoolRequest, UpdateSandboxRequest,
+    ArchivedSandboxesPaginationDirection, ClaimSandboxRequest, CreateNetworkRequest,
+    CreateSandboxPoolRequest, CreateSandboxRequest, GetSandboxLogsRequest,
+    ListArchivedSandboxesParams, SnapshotType, UpdateSandboxPoolRequest, UpdateSandboxRequest,
 };
 use tensorlake::sandboxes::{
     DEFAULT_WAIT_POLL_INTERVAL, SandboxProxyClient, SandboxProxyTarget, SandboxesClient,
     resolve_sandbox_proxy_target, select_sandbox_proxy_url,
 };
 use tensorlake::{
-    ClientBuilder,
+    ClientBuilder, ClientHandle,
     error::{SdkError, TransportFailure},
     retry::{RetryPolicy, retry},
 };
@@ -290,14 +290,14 @@ impl DeferredHttpClient {
 /// HTTP/2 connections are coalesced across every sandbox in a session.
 #[napi]
 pub struct NativeSandboxClient {
-    client: DeferredHttpClient,
+    client: ClientHandle<DeferredHttpClient>,
     api_url: String,
     namespace: String,
 }
 
 impl NativeSandboxClient {
     async fn client(&self) -> napi::Result<SandboxesClient> {
-        let client = self.client.get().await?;
+        let client = self.client.get().map_err(into_napi_error)?.get().await?;
         let log_client = client.with_base_url(&self.api_url);
         // A TENSORLAKE_SANDBOX_API_URL override names a sandbox proxy, which
         // takes the flat cloud paths even when the API URL is a local server.
@@ -322,11 +322,58 @@ impl NativeSandboxClient {
         namespace: Option<String>,
         user_agent: Option<String>,
         request_timeout_sec: Option<f64>,
+        oidc_token: Option<String>,
+        oidc_policy_id: Option<String>,
+        oidc_audience: Option<String>,
     ) -> napi::Result<Self> {
         let lifecycle_url = resolve_sandbox_lifecycle_url(&api_url);
-        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url);
-        if let Some(token) = api_key.as_deref() {
+        let mut lifecycle_builder = ClientBuilder::new(&lifecycle_url).oidc_api_url(&api_url);
+        if let Some(proj) = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lifecycle_builder = lifecycle_builder.oidc_project_id(proj);
+        }
+        if let Some(token) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lifecycle_builder = lifecycle_builder.bearer_token(token);
+        } else {
+            let token = oidc_token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let policy_id = oidc_policy_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let audience = oidc_audience
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if token.is_some() || policy_id.is_some() || audience.is_some() {
+                let resolved_project = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        std::env::var(tensorlake::oidc::ENV_PROJECT_ID)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                let resolved_policy = policy_id.or_else(|| {
+                    std::env::var(tensorlake::oidc::ENV_OIDC_POLICY_ID)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+                lifecycle_builder = lifecycle_builder.oidc_auth(tensorlake::OidcAuthConfig {
+                    oidc_token: token,
+                    oidc_token_file: None,
+                    project_id: resolved_project,
+                    policy_id: resolved_policy,
+                    audience,
+                    api_url: Some(api_url.clone()),
+                });
+            }
         }
         if let (Some(org_id), Some(project_id)) =
             (organization_id.as_deref(), project_id.as_deref())
@@ -342,10 +389,15 @@ impl NativeSandboxClient {
         }
 
         Ok(Self {
-            client: DeferredHttpClient::new(lifecycle_builder),
+            client: ClientHandle::new(DeferredHttpClient::new(lifecycle_builder)),
             api_url,
             namespace: namespace.unwrap_or_else(|| "default".to_string()),
         })
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.client.close();
     }
 
     #[napi]
@@ -383,7 +435,7 @@ impl NativeSandboxClient {
             .map(|seconds| duration_from_seconds("request_timeout_sec", seconds))
             .transpose()?;
         Ok(NativeSandboxProxyClient {
-            client: self.client.clone(),
+            client: ClientHandle::new(self.client.get().map_err(into_napi_error)?),
             target,
             routing_hint,
             timeout,
@@ -872,6 +924,60 @@ impl NativeSandboxClient {
     }
 
     #[napi]
+    pub async fn create_network(&self, request_json: String) -> napi::Result<TracedJson> {
+        let request: CreateNetworkRequest = parse_json_payload(&request_json)?;
+        // Creating a network is not idempotent, so only failures that provably
+        // never reached the server are replayed.
+        let traced = replay_if_never_delivered(self.client().await?, |client| {
+            let request = request.clone();
+            async move { client.create_network(&request).await }
+        })
+        .await
+        .map_err(into_napi_error)?;
+        let json =
+            serde_json::to_string(&*traced).map_err(|e| into_napi_error(SdkError::from(e)))?;
+        Ok(TracedJson {
+            trace_id: traced.trace_id.clone(),
+            json,
+        })
+    }
+
+    #[napi]
+    pub async fn get_network(&self, network_id: String) -> napi::Result<TracedJson> {
+        with_retry(self.client().await?, 5, move |c| {
+            let network_id = network_id.clone();
+            async move {
+                let traced = c.get_network(&network_id).await?;
+                let trace_id = traced.trace_id.clone();
+                let json = serde_json::to_string(&*traced)?;
+                Ok(TracedJson { trace_id, json })
+            }
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn list_networks(&self) -> napi::Result<TracedJson> {
+        with_retry(self.client().await?, 5, move |c| async move {
+            let traced = c.list_networks().await?;
+            let trace_id = traced.trace_id.clone();
+            let json = serde_json::to_string(&*traced)?;
+            Ok(TracedJson { trace_id, json })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn delete_network(&self, network_id: String) -> napi::Result<String> {
+        replay_if_never_delivered(self.client().await?, move |c| {
+            let network_id = network_id.clone();
+            async move { c.delete_network(&network_id).await.map(|t| t.trace_id) }
+        })
+        .await
+        .map_err(into_napi_error)
+    }
+
+    #[napi]
     pub async fn create_pool(&self, request_json: String) -> napi::Result<TracedJson> {
         let request: CreateSandboxPoolRequest = parse_json_payload(&request_json)?;
         with_retry(self.client().await?, 5, move |c| {
@@ -944,11 +1050,12 @@ impl NativeSandboxClient {
 /// A stream owns its cancellation state; JS receives only a cancellation
 /// function and the result Promise, never a borrowed native control object.
 #[napi(object, object_from_js = false)]
-pub struct NativeStreamCall {
-    #[napi(ts_type = "Promise<string>")]
-    pub result: JsObject,
-    pub cancel: JsFunction,
+pub struct NativeStreamCall<'env> {
+    pub result: PromiseRaw<'env, String>,
+    pub cancel: Function<'env, (), ()>,
 }
+
+type StreamEmitter = ThreadsafeFunction<String, Either<(), Promise<()>>, String, Status, false>;
 
 async fn cancellable_stream(
     control: tokio::sync::watch::Sender<bool>,
@@ -970,14 +1077,18 @@ async fn cancellable_stream(
 #[napi]
 #[derive(Clone)]
 pub struct NativeSandboxProxyClient {
-    client: DeferredHttpClient,
+    client: ClientHandle<DeferredHttpClient>,
     target: SandboxProxyTarget,
     routing_hint: Option<String>,
     timeout: Option<Duration>,
 }
 
 impl NativeSandboxProxyClient {
-    fn spawn_stream<F, Fut>(&self, env: Env, operation: F) -> napi::Result<NativeStreamCall>
+    fn spawn_stream<'env, F, Fut>(
+        &self,
+        env: &'env Env,
+        operation: F,
+    ) -> napi::Result<NativeStreamCall<'env>>
     where
         F: FnOnce(Self) -> Fut + Send + 'static,
         Fut: Future<Output = napi::Result<String>> + Send + 'static,
@@ -1001,6 +1112,8 @@ impl NativeSandboxProxyClient {
     async fn client(&self) -> napi::Result<SandboxProxyClient> {
         let client = self
             .client
+            .get()
+            .map_err(into_napi_error)?
             .get()
             .await?
             .with_base_url_and_timeout(&self.target.base_url, self.timeout)
@@ -1046,11 +1159,16 @@ impl NativeSandboxProxyClient {
             .map(|seconds| duration_from_seconds("request_timeout_sec", seconds))
             .transpose()?;
         Ok(Self {
-            client: DeferredHttpClient::new(builder),
+            client: ClientHandle::new(DeferredHttpClient::new(builder)),
             target,
             routing_hint,
             timeout,
         })
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.client.close();
     }
 
     #[napi]
@@ -1205,57 +1323,51 @@ impl NativeSandboxProxyClient {
     // -- Streaming output (events delivered live via `emit`) --
 
     #[napi]
-    pub fn follow_stdout(
+    pub fn follow_stdout<'env>(
         &self,
-        env: Env,
+        env: &'env Env,
         process: String,
-        emit: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
-    ) -> napi::Result<NativeStreamCall> {
+        emit: StreamEmitter,
+    ) -> napi::Result<NativeStreamCall<'env>> {
         self.spawn_stream(env, |client| async move {
             client
                 .client()
                 .await?
-                .follow_stdout_streaming_async(process, move |event| {
-                    emit_event(emit.clone(), event)
-                })
+                .follow_stdout_streaming_async(process, |event| emit_event(&emit, event))
                 .await
                 .map_err(into_napi_error)
         })
     }
 
     #[napi]
-    pub fn follow_stderr(
+    pub fn follow_stderr<'env>(
         &self,
-        env: Env,
+        env: &'env Env,
         process: String,
-        emit: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
-    ) -> napi::Result<NativeStreamCall> {
+        emit: StreamEmitter,
+    ) -> napi::Result<NativeStreamCall<'env>> {
         self.spawn_stream(env, |client| async move {
             client
                 .client()
                 .await?
-                .follow_stderr_streaming_async(process, move |event| {
-                    emit_event(emit.clone(), event)
-                })
+                .follow_stderr_streaming_async(process, |event| emit_event(&emit, event))
                 .await
                 .map_err(into_napi_error)
         })
     }
 
     #[napi]
-    pub fn follow_output(
+    pub fn follow_output<'env>(
         &self,
-        env: Env,
+        env: &'env Env,
         process: String,
-        emit: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
-    ) -> napi::Result<NativeStreamCall> {
+        emit: StreamEmitter,
+    ) -> napi::Result<NativeStreamCall<'env>> {
         self.spawn_stream(env, |client| async move {
             client
                 .client()
                 .await?
-                .follow_output_streaming_async(process, move |event| {
-                    emit_event(emit.clone(), event)
-                })
+                .follow_output_streaming_async(process, |event| emit_event(&emit, event))
                 .await
                 .map_err(into_napi_error)
         })
@@ -1264,18 +1376,18 @@ impl NativeSandboxProxyClient {
     /// Start a process and stream lifecycle events live via `emit`. Resolves
     /// with the trace id once the process exits.
     #[napi]
-    pub fn run_process_streaming(
+    pub fn run_process_streaming<'env>(
         &self,
-        env: Env,
+        env: &'env Env,
         payload_json: String,
-        emit: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
-    ) -> napi::Result<NativeStreamCall> {
+        emit: StreamEmitter,
+    ) -> napi::Result<NativeStreamCall<'env>> {
         self.spawn_stream(env, |client| async move {
             let payload: Value = parse_json_payload(&payload_json)?;
             client
                 .client()
                 .await?
-                .run_process_streaming_async(&payload, move |event| emit_event(emit.clone(), event))
+                .run_process_streaming_async(&payload, |event| emit_event(&emit, event))
                 .await
                 .map_err(into_napi_error)
         })
@@ -1463,13 +1575,10 @@ pub fn validate_managed_name(name: String) -> napi::Result<()> {
 
 /// Await the JS consumer's acknowledgement. Rust stops polling the response
 /// while the worker/main-thread bridge has an outstanding event.
-async fn emit_event<E: serde::Serialize>(
-    emit: ThreadsafeFunction<String, ErrorStrategy::Fatal>,
-    event: E,
-) -> Result<(), SdkError> {
+async fn emit_event<E: serde::Serialize>(emit: &StreamEmitter, event: E) -> Result<(), SdkError> {
     let serialized = serde_json::to_string(&event)?;
     let ack: Either<(), Promise<()>> = emit
-        .call_async(serialized)
+        .call_async_catch(serialized)
         .await
         .map_err(|error| SdkError::ClientError(error.to_string()))?;
     match ack {

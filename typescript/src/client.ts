@@ -1,4 +1,5 @@
 import * as defaults from "./defaults.js";
+import { hasAmbientOidcEnv, isLocalhostUrl } from "./oidc.js";
 import { enumValue, withRaw } from "./enum.js";
 import {
   RemoteAPIError,
@@ -7,9 +8,8 @@ import {
   formatErrorDetails,
 } from "./errors.js";
 import type { Traced } from "./traced.js";
-import { releaseNativeHandle } from "./native-worker-client.js";
+import { LifecycleOwner } from "./lifecycle-owner.js";
 import {
-  callNative,
   loadNativeSandboxBinding,
   type NativeErrorContext,
   type NativeSandboxClient,
@@ -18,10 +18,14 @@ import {
 import {
   type ArchivedSandboxInfo,
   type AttachFileSystemOptions,
+  type CopiedSandboxResponse,
   type CopySandboxOptions,
   type CopySandboxResponse,
   type ClaimSandboxOptions,
   type CreateAndConnectOptions,
+  type CreateNetworkOptions,
+  type NetworkInfo,
+  type NetworkDetails,
   type CreatePoolOptions,
   type CreateSandboxOptions,
   type CreateSandboxPoolResponse,
@@ -41,6 +45,7 @@ import {
   type SandboxPoolInfo,
   type SandboxProcessLogFiltersResponse,
   SandboxStatus,
+  SandboxCapability,
   isSandboxPending,
   type SnapshotAndWaitOptions,
   type SnapshotInfo,
@@ -55,12 +60,26 @@ import {
   toSnakeKeys,
 } from "./models.js";
 import { PendingSandbox, type PendingSandboxBinding } from "./pending-sandbox.js";
-import { Sandbox } from "./sandbox.js";
+import { Sandbox, routingClient } from "./sandbox.js";
 import { nowMs, logSdkTimingEvent, logSdkTiming } from "./sdk-timings.js";
 import { explicitProxyUrlOverride } from "./url.js";
 
 /** Seconds between `GET /sandboxes/{id}` polls while waiting for a sandbox to run (ADR 0086). */
 export const DEFAULT_WAIT_POLL_INTERVAL_SEC = 2;
+
+function parseResponse<T>(raw: unknown, idField?: string): T {
+  const response = fromSnakeKeys(raw, idField) as Record<string, unknown> | null;
+  if (idField === "sandboxId" && response && "network" in response) {
+    response.networkMembership = response.network;
+    delete response.network;
+  }
+  if (Array.isArray(response?.capabilities)) {
+    response.capabilities = response.capabilities.map((value) =>
+      enumValue(SandboxCapability, value),
+    );
+  }
+  return response as T;
+}
 
 function parseSnapshot<T extends CreateSnapshotResponse>(raw: Record<string, unknown>): T {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -70,7 +89,7 @@ function parseSnapshot<T extends CreateSnapshotResponse>(raw: Record<string, unk
     throw new SandboxError("Invalid snapshot response: missing status");
   }
   return withRaw({
-    ...fromSnakeKeys(raw, "snapshotId") as Record<string, unknown>,
+    ...parseResponse<Record<string, unknown>>(raw, "snapshotId"),
     status: enumValue(SnapshotStatus, raw.status),
   } as T, raw);
 }
@@ -149,6 +168,31 @@ function gpuRequest(
   return [{ count: gpus, model: gpuModel }];
 }
 
+// Internal copies must keep the original caller's credentials even if the
+// process environment changes before the next request.
+const resolvedCredentials = Symbol("resolvedCredentials");
+const parentClient = Symbol("parentClient");
+
+function acquire(client: SandboxClient): SandboxClient {
+  const options: SandboxClientOptions & { [parentClient]: SandboxClient } = {
+    [parentClient]: client,
+  };
+  return new SandboxClient(options, true);
+}
+
+/** @internal Keep an operation on its original transport across every await. */
+export async function withLifecycleClient<T>(
+  parent: SandboxClient,
+  run: (client: SandboxClient) => Promise<T>,
+): Promise<T> {
+  const client = acquire(parent);
+  try {
+    return await run(client);
+  } finally {
+    client.close();
+  }
+}
+
 /**
  * Client for managing TensorLake sandboxes, pools, and snapshots.
  *
@@ -158,12 +202,8 @@ function gpuRequest(
  * response. There is no TypeScript-side HTTP transport.
  */
 export class SandboxClient {
-  private readonly native: NativeSandboxClient;
-  private readonly apiUrl: string;
-  private readonly apiKey: string | undefined;
-  private readonly organizationId: string | undefined;
-  private readonly projectId: string | undefined;
-  private readonly namespace: string;
+  readonly #owner: LifecycleOwner;
+  readonly #clientOptions: SandboxClientOptions & { [resolvedCredentials]: true };
   private readonly requestTimeoutMs: number;
 
   /** @internal Pass `true` to suppress the deprecation warning when used by `Sandbox.create()` / `Sandbox.connect()`. */
@@ -173,23 +213,90 @@ export class SandboxClient {
         "[tensorlake] SandboxClient is deprecated; use Sandbox.create() / Sandbox.connect() instead.",
       );
     }
-    this.apiUrl = options?.apiUrl ?? defaults.API_URL;
-    this.apiKey = options?.apiKey ?? defaults.API_KEY;
-    this.organizationId = options?.organizationId;
-    this.projectId = options?.projectId;
-    this.namespace = options?.namespace ?? defaults.NAMESPACE;
+    if (options && parentClient in options) {
+      const parent = options[parentClient] as SandboxClient;
+      this.#owner = parent.#owner.acquire();
+      this.#clientOptions = parent.#clientOptions;
+      this.requestTimeoutMs = parent.requestTimeoutMs;
+      return;
+    }
+    const resolved = options != null && resolvedCredentials in options;
+    const apiUrl = options?.apiUrl ?? defaults.API_URL;
+    const apiKey = resolved
+      ? options.apiKey
+      : options?.apiKey?.trim() || process.env.TENSORLAKE_API_KEY?.trim() || undefined;
+    const { organizationId, projectId } = options ?? {};
+    const namespace = options?.namespace ?? defaults.NAMESPACE;
     this.requestTimeoutMs = resolveRequestTimeoutMs(options);
 
+    let effectiveOidcToken = options?.oidcToken?.trim() || undefined;
+    let effectiveOidcPolicyId = options?.oidcPolicyId?.trim() || undefined;
+    let effectiveOidcAudience = options?.oidcAudience?.trim() || undefined;
+
+    // Forward live per-invocation env tokens to the persistent native worker
+    // thread when no API key is configured (skipping token files so Rust
+    // re-reads rotating files from disk on refresh).
+    if (!resolved && !apiKey && !isLocalhostUrl(apiUrl)) {
+      const explicitOidc = Boolean(
+        effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
+      );
+      if (explicitOidc || hasAmbientOidcEnv(projectId)) {
+        if (!effectiveOidcToken && !process.env.TENSORLAKE_OIDC_TOKEN_FILE?.trim()) {
+          effectiveOidcToken =
+            process.env.TENSORLAKE_OIDC_TOKEN?.trim() ||
+            process.env.VERCEL_OIDC_TOKEN?.trim() ||
+            undefined;
+        }
+        if (!effectiveOidcPolicyId) {
+          effectiveOidcPolicyId =
+            process.env.TENSORLAKE_OIDC_POLICY_ID?.trim() || undefined;
+        }
+        if (!effectiveOidcAudience) {
+          effectiveOidcAudience =
+            process.env.TENSORLAKE_OIDC_AUDIENCE?.trim() || undefined;
+        }
+      }
+    }
+
+    this.#clientOptions = {
+      [resolvedCredentials]: true,
+      apiUrl,
+      apiKey,
+      organizationId,
+      projectId,
+      namespace,
+      timeoutMs: this.requestTimeoutMs,
+      oidcToken: effectiveOidcToken,
+      oidcPolicyId: effectiveOidcPolicyId,
+      oidcAudience: effectiveOidcAudience,
+    };
     const binding = loadNativeSandboxBinding();
-    this.native = new binding.NativeSandboxClient(
-      this.apiUrl,
-      this.apiKey ?? null,
-      this.organizationId ?? null,
-      this.projectId ?? null,
-      this.namespace,
-      null,
-      this.requestTimeoutMs / 1000,
+    const hasOidcArgs = Boolean(
+      effectiveOidcToken || effectiveOidcPolicyId || effectiveOidcAudience,
     );
+    const native = hasOidcArgs
+      ? new binding.NativeSandboxClient(
+          apiUrl,
+          apiKey ?? null,
+          organizationId ?? null,
+          projectId ?? null,
+          namespace,
+          null,
+          this.requestTimeoutMs / 1000,
+          effectiveOidcToken ?? null,
+          effectiveOidcPolicyId ?? null,
+          effectiveOidcAudience ?? null,
+        )
+      : new binding.NativeSandboxClient(
+          apiUrl,
+          apiKey ?? null,
+          organizationId ?? null,
+          projectId ?? null,
+          namespace,
+          null,
+          this.requestTimeoutMs / 1000,
+        );
+    this.#owner = new LifecycleOwner(native);
   }
 
   /**
@@ -203,6 +310,9 @@ export class SandboxClient {
     apiUrl?: string;
     requestTimeout?: number;
     timeoutMs?: number;
+    oidcToken?: string;
+    oidcPolicyId?: string;
+    oidcAudience?: string;
   }): SandboxClient {
     return new SandboxClient({
       apiUrl: options?.apiUrl ?? "https://api.tensorlake.ai",
@@ -211,6 +321,9 @@ export class SandboxClient {
       projectId: options?.projectId,
       requestTimeout: options?.requestTimeout,
       timeoutMs: options?.timeoutMs,
+      oidcToken: options?.oidcToken,
+      oidcPolicyId: options?.oidcPolicyId,
+      oidcAudience: options?.oidcAudience,
     });
   }
 
@@ -230,54 +343,82 @@ export class SandboxClient {
   }
 
   close(): void {
-    releaseNativeHandle(this.native);
+    this.#owner.close();
   }
 
-  private withRequestTimeout(
+  /** @internal Recreate a lifecycle client without retaining its transport. */
+  _lifecycleFactory(): () => SandboxClient {
+    const options = this.#clientOptions;
+    return () => new SandboxClient(options, true);
+  }
+
+  private async withRequestTimeout<T>(
     requestTimeout: number | undefined,
-  ): SandboxClient {
-    if (requestTimeout == null) {
-      return this;
-    }
-    const timeoutMs = secondsToMillis(requestTimeout);
-    if (timeoutMs === this.requestTimeoutMs) {
-      return this;
-    }
-    return new SandboxClient(
-      {
-        apiUrl: this.apiUrl,
-        apiKey: this.apiKey,
-        organizationId: this.organizationId,
-        projectId: this.projectId,
-        namespace: this.namespace,
-        timeoutMs,
-      },
-      /* _internal */ true,
-    );
+    run: (client: SandboxClient) => Promise<T>,
+  ): Promise<T> {
+    return withLifecycleClient(this, async (client) => {
+      const timeoutMs = requestTimeout == null
+        ? this.requestTimeoutMs
+        : secondsToMillis(requestTimeout);
+      if (timeoutMs === this.requestTimeoutMs) return run(client);
+
+      const timed = new SandboxClient({ ...this.#clientOptions, timeoutMs }, true);
+      try {
+        return await run(timed);
+      } finally {
+        timed.close();
+      }
+    });
   }
 
   // --- Native marshalling helpers ---
 
   /** Run a native JSON call and reshape it into a `Traced<T>`. */
   private async tracedJson<T extends object>(
-    fn: () => Promise<{ traceId: string; json: string }>,
+    fn: (native: NativeSandboxClient) => Promise<TracedJson>,
     idField?: string,
     context?: NativeErrorContext,
   ): Promise<Traced<T>> {
-    const { traceId, json } = await callNative(fn, context);
-    return Object.assign(fromSnakeKeys(JSON.parse(json), idField) as T, {
+    const { traceId, json } = await this.#owner.request(fn, context);
+    return Object.assign(parseResponse<T>(JSON.parse(json), idField), {
       traceId,
     }) as Traced<T>;
   }
 
   /** Run a native JSON call and reshape it into a plain `T` (no trace id). */
   private async plainJson<T>(
-    fn: () => Promise<{ traceId: string; json: string }>,
+    fn: (native: NativeSandboxClient) => Promise<TracedJson>,
     idField?: string,
     context?: NativeErrorContext,
   ): Promise<T> {
-    const { json } = await callNative(fn, context);
-    return fromSnakeKeys(JSON.parse(json), idField) as T;
+    const { json } = await this.#owner.request(fn, context);
+    return parseResponse<T>(JSON.parse(json), idField);
+  }
+
+  /** Create a private network in the current project. */
+  async createNetwork(options: CreateNetworkOptions = {}): Promise<Traced<NetworkInfo>> {
+    const { id, cidr } = options;
+    return this.tracedJson<NetworkInfo>((native) =>
+      native.createNetwork(JSON.stringify({ id, cidr })),
+    );
+  }
+
+  /** List networks in the current project. */
+  async listNetworks(): Promise<Traced<NetworkInfo[]>> {
+    const { networks, traceId } = await this.tracedJson<{ networks: NetworkInfo[] }>(
+      (native) => native.listNetworks(),
+    );
+    return Object.assign(networks, { traceId });
+  }
+
+  /** Get a network and its members' private addresses. */
+  async getNetwork(networkId: string): Promise<Traced<NetworkDetails>> {
+    return this.tracedJson<NetworkDetails>((native) => native.getNetwork(networkId));
+  }
+
+  /** Delete an empty network. */
+  async deleteNetwork(networkId: string): Promise<void> {
+    await this.#owner.request((native) => native.deleteNetwork(networkId));
   }
 
   // --- Sandbox CRUD ---
@@ -309,7 +450,7 @@ export class SandboxClient {
     }
     const body = SandboxClient.buildCreateRequestBody(options);
     return this.tracedJson<CreateSandboxResponse>(
-      () => this.native.createSandbox(JSON.stringify(body)),
+      (native) => native.createSandbox(JSON.stringify(body)),
       "sandboxId",
     );
   }
@@ -330,16 +471,18 @@ export class SandboxClient {
       ...options,
       wait: false,
     });
-    const record = await this.tracedJson<PendingSandboxRecord>(() =>
-      this.native.createSandboxNoWait(JSON.stringify(body)),
-    );
-    return new PendingSandbox(record, {
-      client: this,
-      proxyUrl: binding.proxyUrl,
-      requestTimeout: binding.requestTimeout,
-      requestedName: options?.name ?? null,
-      ownsSandbox: binding.ownsSandbox,
-      traceId: record.traceId,
+    return withLifecycleClient(this, async (client) => {
+      const record = await client.tracedJson<PendingSandboxRecord>((native) =>
+        native.createSandboxNoWait(JSON.stringify(body)),
+      );
+      return new PendingSandbox(record, {
+        client: acquire(client),
+        proxyUrl: binding.proxyUrl,
+        requestTimeout: binding.requestTimeout,
+        requestedName: options?.name ?? null,
+        ownsSandbox: binding.ownsSandbox,
+        traceId: record.traceId,
+      });
     });
   }
 
@@ -349,20 +492,22 @@ export class SandboxClient {
     binding: PendingSandboxBinding,
     options?: ReadyOptions,
   ): Promise<Sandbox> {
-    const budget = options?.timeout ?? this.requestTimeoutMs / 1000;
-    const observed = await this.waitForSandbox(
-      sandboxId,
-      budget,
-      options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
-    );
-    return this.settleWait(observed, {
-      budget,
-      proxyUrl: binding.proxyUrl,
-      requestTimeout: binding.requestTimeout,
-      cancelOnTimeout: options?.cancelOnTimeout ?? false,
-      requestedName: binding.requestedName,
-      ownsSandbox: binding.ownsSandbox,
-      traceId: binding.traceId,
+    return withLifecycleClient(this, async (client) => {
+      const budget = options?.timeout ?? client.requestTimeoutMs / 1000;
+      const observed = await client.waitForSandbox(
+        sandboxId,
+        budget,
+        options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
+      );
+      return client.settleWait(observed, {
+        budget,
+        proxyUrl: binding.proxyUrl,
+        requestTimeout: binding.requestTimeout,
+        cancelOnTimeout: options?.cancelOnTimeout ?? false,
+        requestedName: binding.requestedName,
+        ownsSandbox: binding.ownsSandbox,
+        traceId: binding.traceId,
+      });
     });
   }
 
@@ -383,7 +528,7 @@ export class SandboxClient {
       throw new SandboxError("pollInterval must be a positive number of seconds");
     }
     return this.tracedJson<SandboxInfo>(
-      () => this.native.waitForSandbox(sandboxId, timeout, pollInterval),
+      (native) => native.waitForSandbox(sandboxId, timeout, pollInterval),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -423,7 +568,7 @@ export class SandboxClient {
     if (status === SandboxStatus.RUNNING) {
       const explicitProxyUrl =
         options.proxyUrl ?? explicitProxyUrlOverride() ?? undefined;
-      const selectedProxyUrl = await this.native.selectSandboxProxyUrl(
+      const selectedProxyUrl = await this.#owner.selectSandboxProxyUrl(
         sandboxId,
         observed.sandboxUrl ?? null,
         observed.ingressEndpoint ?? null,
@@ -514,6 +659,7 @@ export class SandboxClient {
       ...(gpuResources != null ? { gpus: gpuResources } : {}),
     };
     const body: Record<string, unknown> = {};
+    if (options?.capabilities != null) body.capabilities = options.capabilities;
     if (Object.keys(resources).length > 0) body.resources = resources;
 
     if (options?.image != null) body.image = options.image;
@@ -531,15 +677,22 @@ export class SandboxClient {
       body.file_systems = options.fileSystems.map(fileSystemMountToWire);
     }
 
+    if (options?.networkMembership != null) {
+      body.network_membership = toSnakeKeys(options.networkMembership);
+    }
     if (
       options?.allowInternetAccess === false ||
       options?.allowOut != null ||
-      options?.denyOut != null
+      options?.denyOut != null ||
+      options?.allowIn != null ||
+      options?.denyIn != null
     ) {
       body.network = {
         allow_internet_access: options?.allowInternetAccess ?? true,
         allow_out: options?.allowOut ?? [],
         deny_out: options?.denyOut ?? [],
+        allow_in: options?.allowIn,
+        deny_in: options?.denyIn,
       };
     }
     if (options?.autoResume != null) body.auto_resume = options.autoResume;
@@ -560,7 +713,7 @@ export class SandboxClient {
   /** Get current state and metadata for a sandbox by ID. */
   async get(sandboxId: string): Promise<Traced<SandboxInfo>> {
     return this.tracedJson<SandboxInfo>(
-      () => this.native.getSandbox(sandboxId),
+      (native) => native.getSandbox(sandboxId),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -568,14 +721,14 @@ export class SandboxClient {
 
   /** List all sandboxes in the namespace. */
   async list(): Promise<Traced<SandboxInfo[]>> {
-    const { traceId, json } = await callNative(() =>
-      this.native.listSandboxes(),
+    const { traceId, json } = await this.#owner.request((native) =>
+      native.listSandboxes(),
     );
     const parsed = JSON.parse(json) as {
       sandboxes?: Record<string, unknown>[];
     };
     const sandboxes = (parsed.sandboxes ?? []).map(
-      (s) => fromSnakeKeys(s, "sandboxId") as SandboxInfo,
+      (s) => parseResponse<SandboxInfo>(s, "sandboxId"),
     );
     return Object.assign(sandboxes, { traceId });
   }
@@ -589,8 +742,8 @@ export class SandboxClient {
   async listArchived(
     options?: ListArchivedSandboxesOptions,
   ): Promise<Traced<ListArchivedSandboxesResponse>> {
-    const { traceId, json } = await callNative(() =>
-      this.native.listArchivedSandboxes(
+    const { traceId, json } = await this.#owner.request((native) =>
+      native.listArchivedSandboxes(
         options?.limit ?? null,
         options?.cursor ?? null,
         options?.direction ?? null,
@@ -602,7 +755,7 @@ export class SandboxClient {
       next_cursor?: string;
     };
     const sandboxes = (parsed.sandboxes ?? []).map(
-      (s) => fromSnakeKeys(s, "sandboxId") as ArchivedSandboxInfo,
+      (s) => parseResponse<ArchivedSandboxInfo>(s, "sandboxId"),
     );
     const response: ListArchivedSandboxesResponse = {
       sandboxes,
@@ -615,7 +768,7 @@ export class SandboxClient {
   /** Get a single archived sandbox by id. */
   async getArchived(sandboxId: string): Promise<Traced<ArchivedSandboxInfo>> {
     return this.tracedJson<ArchivedSandboxInfo>(
-      () => this.native.getArchivedSandbox(sandboxId),
+      (native) => native.getArchivedSandbox(sandboxId),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -635,8 +788,8 @@ export class SandboxClient {
       tail: options?.tail,
       body: options?.body,
     };
-    const { traceId, json } = await callNative(
-      () => this.native.getSandboxLogs(JSON.stringify(body)),
+    const { traceId, json } = await this.#owner.request(
+      (native) => native.getSandboxLogs(JSON.stringify(body)),
       { sandboxId, notFoundKind: "sandbox" },
     );
     return Object.assign(JSON.parse(json) as SandboxLogsResponse, { traceId });
@@ -646,8 +799,8 @@ export class SandboxClient {
   async listLogProcesses(
     sandboxId: string,
   ): Promise<Traced<SandboxProcessLogFiltersResponse>> {
-    const { traceId, json } = await callNative(
-      () => this.native.listSandboxLogProcesses(sandboxId),
+    const { traceId, json } = await this.#owner.request(
+      (native) => native.listSandboxLogProcesses(sandboxId),
       { sandboxId, notFoundKind: "sandbox" },
     );
     return Object.assign(JSON.parse(json) as SandboxProcessLogFiltersResponse, {
@@ -719,12 +872,12 @@ export class SandboxClient {
       );
     }
     return this.tracedJson<SandboxInfo>(
-      () => resizing
-        ? this.native.updateSandbox(
+      (native) => resizing
+        ? native.updateSandbox(
             sandboxId, JSON.stringify(body), options.wait ?? true,
             options.timeout ?? 300, options.pollInterval ?? 1,
           )
-        : this.native.updateSandbox(sandboxId, JSON.stringify(body)),
+        : native.updateSandbox(sandboxId, JSON.stringify(body)),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -741,7 +894,7 @@ export class SandboxClient {
       throw new SandboxError("generation must be a positive safe integer");
     }
     return this.tracedJson<SandboxInfo>(
-      () => this.native.waitForResourceResize(
+      (native) => native.waitForResourceResize(
         sandboxId, generation, options.timeout ?? 300, options.pollInterval ?? 1,
       ),
       "sandboxId",
@@ -766,17 +919,19 @@ export class SandboxClient {
     ports: number[],
     options?: { allowUnauthenticatedAccess?: boolean },
   ): Promise<SandboxInfo> {
-    const requestedPorts = normalizeUserPorts(ports);
-    const current = await this.getPortAccess(sandboxId);
-    const desiredPorts = dedupeAndSortPorts([
-      ...current.exposedPorts,
-      ...requestedPorts,
-    ]);
-    return this.update(sandboxId, {
-      allowUnauthenticatedAccess:
-        options?.allowUnauthenticatedAccess ??
-        current.allowUnauthenticatedAccess,
-      exposedPorts: desiredPorts,
+    return withLifecycleClient(this, async (client) => {
+      const requestedPorts = normalizeUserPorts(ports);
+      const current = await client.getPortAccess(sandboxId);
+      const desiredPorts = dedupeAndSortPorts([
+        ...current.exposedPorts,
+        ...requestedPorts,
+      ]);
+      return client.update(sandboxId, {
+        allowUnauthenticatedAccess:
+          options?.allowUnauthenticatedAccess ??
+          current.allowUnauthenticatedAccess,
+        exposedPorts: desiredPorts,
+      });
     });
   }
 
@@ -785,23 +940,25 @@ export class SandboxClient {
     sandboxId: string,
     ports: number[],
   ): Promise<SandboxInfo> {
-    const requestedPorts = normalizeUserPorts(ports);
-    const current = await this.getPortAccess(sandboxId);
-    const toRemove = new Set(requestedPorts);
-    const desiredPorts = current.exposedPorts.filter(
-      (port) => !toRemove.has(port),
-    );
-    return this.update(sandboxId, {
-      allowUnauthenticatedAccess: desiredPorts.length
-        ? current.allowUnauthenticatedAccess
-        : false,
-      exposedPorts: desiredPorts,
+    return withLifecycleClient(this, async (client) => {
+      const requestedPorts = normalizeUserPorts(ports);
+      const current = await client.getPortAccess(sandboxId);
+      const toRemove = new Set(requestedPorts);
+      const desiredPorts = current.exposedPorts.filter(
+        (port) => !toRemove.has(port),
+      );
+      return client.update(sandboxId, {
+        allowUnauthenticatedAccess: desiredPorts.length
+          ? current.allowUnauthenticatedAccess
+          : false,
+        exposedPorts: desiredPorts,
+      });
     });
   }
 
   /** Terminate and delete a sandbox. */
   async delete(sandboxId: string): Promise<void> {
-    await callNative(() => this.native.deleteSandbox(sandboxId), {
+    await this.#owner.request((native) => native.deleteSandbox(sandboxId), {
       sandboxId,
       notFoundKind: "sandbox",
     });
@@ -823,14 +980,16 @@ export class SandboxClient {
     sandboxId: string,
     options?: SuspendResumeOptions,
   ): Promise<void> {
-    await this.changeLifecycle(
-      sandboxId,
-      "suspend",
-      SandboxStatus.SUSPENDED,
-      () => this.native.suspendSandbox(sandboxId),
-      (waitSec) => this.native.suspendSandboxAndWait(sandboxId, waitSec),
-      options,
-    );
+    return withLifecycleClient(this, async (client) => {
+      await client.changeLifecycle(
+        sandboxId,
+        "suspend",
+        SandboxStatus.SUSPENDED,
+        (native) => native.suspendSandbox(sandboxId),
+        (native, waitSec) => native.suspendSandboxAndWait(sandboxId, waitSec),
+        options,
+      );
+    });
   }
 
   /**
@@ -848,14 +1007,16 @@ export class SandboxClient {
     sandboxId: string,
     options?: SuspendResumeOptions,
   ): Promise<void> {
-    await this.changeLifecycle(
-      sandboxId,
-      "resume",
-      SandboxStatus.RUNNING,
-      () => this.native.resumeSandbox(sandboxId),
-      (waitSec) => this.native.resumeSandboxAndWait(sandboxId, waitSec),
-      options,
-    );
+    return withLifecycleClient(this, async (client) => {
+      await client.changeLifecycle(
+        sandboxId,
+        "resume",
+        SandboxStatus.RUNNING,
+        (native) => native.resumeSandbox(sandboxId),
+        (native, waitSec) => native.resumeSandboxAndWait(sandboxId, waitSec),
+        options,
+      );
+    });
   }
 
   /**
@@ -867,13 +1028,13 @@ export class SandboxClient {
     sandboxId: string,
     action: "suspend" | "resume",
     target: SandboxStatus,
-    send: () => Promise<string>,
-    sendAndWait: (waitSec: number) => Promise<boolean>,
+    send: (native: NativeSandboxClient) => Promise<string>,
+    sendAndWait: (native: NativeSandboxClient, waitSec: number) => Promise<boolean>,
     options?: SuspendResumeOptions,
   ): Promise<void> {
     const context = { sandboxId, notFoundKind: "sandbox" } as const;
     if (options?.wait === false) {
-      await callNative(send, context);
+      await this.#owner.request(send, context);
       return;
     }
     const timeout = options?.timeout ?? 300;
@@ -881,7 +1042,10 @@ export class SandboxClient {
     const deadline = Date.now() + timeout * 1000;
     let settled: boolean;
     try {
-      settled = await callNative(() => sendAndWait(timeout), context);
+      settled = await this.#owner.request(
+        (native) => sendAndWait(native, timeout),
+        context,
+      );
     } catch (error) {
       if (!(error instanceof RemoteAPIError) || error.statusCode !== 409) {
         throw error;
@@ -929,8 +1093,8 @@ export class SandboxClient {
       options?.snapshotId,
     );
     return this.tracedJson<SandboxInfo>(
-      () =>
-        this.native.attachFileSystem(
+      (native) =>
+        native.attachFileSystem(
           sandboxId,
           fileSystemId,
           mountPath,
@@ -955,7 +1119,7 @@ export class SandboxClient {
     mountPath: string,
   ): Promise<Traced<SandboxInfo>> {
     return this.tracedJson<SandboxInfo>(
-      () => this.native.detachFileSystem(sandboxId, mountPath),
+      (native) => native.detachFileSystem(sandboxId, mountPath),
       "sandboxId",
       { sandboxId, notFoundKind: "sandbox" },
     );
@@ -977,10 +1141,10 @@ export class SandboxClient {
           })
         : undefined;
     return this.tracedJson<CreateSandboxResponse>(
-      () =>
+      (native) =>
         requestJson == null
-          ? this.native.claimSandbox(poolId)
-          : this.native.claimSandbox(poolId, requestJson),
+          ? native.claimSandbox(poolId)
+          : native.claimSandbox(poolId, requestJson),
       "sandboxId",
       { poolId, notFoundKind: "pool" },
     );
@@ -1001,12 +1165,23 @@ export class SandboxClient {
     if (!Number.isInteger(times) || times < 1) {
       throw new SandboxError("times must be a positive integer");
     }
-    const client = this.withRequestTimeout(options?.requestTimeout);
-    return client.tracedJson<CopySandboxResponse>(
-      () => client.native.copySandbox(sandboxId, times),
-      "sandboxId",
-      { sandboxId, notFoundKind: "sandbox" },
-    );
+    return this.withRequestTimeout(options?.requestTimeout, async (client) => {
+      const { traceId, json } = await client.#owner.request(
+        (native) => native.copySandbox(sandboxId, times),
+        { sandboxId, notFoundKind: "sandbox" },
+      );
+      const parsed = JSON.parse(json) as {
+        source_sandbox_id: string;
+        sandboxes: unknown[];
+      };
+      return {
+        sourceSandboxId: parsed.source_sandbox_id,
+        sandboxes: parsed.sandboxes.map((sandbox) =>
+          parseResponse<CopiedSandboxResponse>(sandbox, "sandboxId"),
+        ),
+        traceId,
+      };
+    });
   }
 
   // --- Snapshots ---
@@ -1023,9 +1198,9 @@ export class SandboxClient {
     sandboxId: string,
     options?: SnapshotOptions,
   ): Promise<CreateSnapshotResponse> {
-    const { json } = await callNative(
-      () =>
-        this.native.createSnapshot(sandboxId, options?.snapshotType ?? null),
+    const { json } = await this.#owner.request(
+      (native) =>
+        native.createSnapshot(sandboxId, options?.snapshotType ?? null),
       { sandboxId, notFoundKind: "sandbox" },
     );
     return parseSnapshot<CreateSnapshotResponse>(JSON.parse(json));
@@ -1033,8 +1208,8 @@ export class SandboxClient {
 
   /** Get current status and metadata for a snapshot by ID. */
   async getSnapshot(snapshotId: string): Promise<Traced<SnapshotInfo>> {
-    const { traceId, json } = await callNative(
-      () => this.native.getSnapshot(snapshotId),
+    const { traceId, json } = await this.#owner.request(
+      (native) => native.getSnapshot(snapshotId),
     );
     return Object.assign(parseSnapshot<SnapshotInfo>(JSON.parse(json)), { traceId });
   }
@@ -1042,7 +1217,7 @@ export class SandboxClient {
   /** List all snapshots in the namespace. */
   async listSnapshots(): Promise<Traced<SnapshotInfo[]>> {
     return parseSnapshotList(
-      await callNative(() => this.native.listSnapshots()),
+      await this.#owner.request((native) => native.listSnapshots()),
     );
   }
 
@@ -1052,13 +1227,13 @@ export class SandboxClient {
    */
   async listSandboxSnapshots(sandboxId: string): Promise<Traced<SnapshotInfo[]>> {
     return parseSnapshotList(
-      await callNative(() => this.native.listSandboxSnapshots(sandboxId)),
+      await this.#owner.request((native) => native.listSandboxSnapshots(sandboxId)),
     );
   }
 
   /** Delete a snapshot by ID. */
   async deleteSnapshot(snapshotId: string): Promise<void> {
-    await callNative(() => this.native.deleteSnapshot(snapshotId));
+    await this.#owner.request((native) => native.deleteSnapshot(snapshotId));
   }
 
   /**
@@ -1072,35 +1247,37 @@ export class SandboxClient {
     sandboxId: string,
     options?: SnapshotAndWaitOptions,
   ): Promise<Traced<SnapshotInfo>> {
-    const timeout = options?.timeout ?? 300;
-    const pollInterval = options?.pollInterval ?? 1;
-    const waitUntil = options?.waitUntil ?? "local_ready";
+    return withLifecycleClient(this, async (client) => {
+      const timeout = options?.timeout ?? 300;
+      const pollInterval = options?.pollInterval ?? 1;
+      const waitUntil = options?.waitUntil ?? "local_ready";
 
-    const result = await this.snapshot(sandboxId, {
-      snapshotType: options?.snapshotType,
+      const result = await client.snapshot(sandboxId, {
+        snapshotType: options?.snapshotType,
+      });
+      const deadline = Date.now() + timeout * 1000;
+
+      while (Date.now() < deadline) {
+        const info = await client.getSnapshot(result.snapshotId);
+        if (snapshotStatusSatisfiesWaitCondition(info.status, waitUntil))
+          return info;
+        if (info.status === SnapshotStatus.FAILED) {
+          throw new SandboxError(
+            `Snapshot ${result.snapshotId} failed: ${info.error}`,
+          );
+        }
+        if (info.status === SnapshotStatus.DELETING) {
+          throw new SandboxError(
+            `Snapshot ${result.snapshotId} is being deleted`,
+          );
+        }
+        await sleep(pollInterval * 1000);
+      }
+
+      throw new SandboxError(
+        `Snapshot ${result.snapshotId} did not reach ${waitUntil} within ${timeout}s`,
+      );
     });
-    const deadline = Date.now() + timeout * 1000;
-
-    while (Date.now() < deadline) {
-      const info = await this.getSnapshot(result.snapshotId);
-      if (snapshotStatusSatisfiesWaitCondition(info.status, waitUntil))
-        return info;
-      if (info.status === SnapshotStatus.FAILED) {
-        throw new SandboxError(
-          `Snapshot ${result.snapshotId} failed: ${info.error}`,
-        );
-      }
-      if (info.status === SnapshotStatus.DELETING) {
-        throw new SandboxError(
-          `Snapshot ${result.snapshotId} is being deleted`,
-        );
-      }
-      await sleep(pollInterval * 1000);
-    }
-
-    throw new SandboxError(
-      `Snapshot ${result.snapshotId} did not reach ${waitUntil} within ${timeout}s`,
-    );
   }
 
   // --- Pools ---
@@ -1121,6 +1298,7 @@ export class SandboxClient {
       timeout_secs: options.timeoutSecs ?? 0,
     };
 
+    if (options.capabilities != null) body.capabilities = options.capabilities;
     if (options.entrypoint != null) body.entrypoint = options.entrypoint;
     if (options.maxContainers != null)
       body.max_containers = options.maxContainers;
@@ -1129,7 +1307,7 @@ export class SandboxClient {
     if (options.network != null) body.network = toSnakeKeys(options.network);
 
     return this.plainJson<CreateSandboxPoolResponse>(
-      () => this.native.createPool(JSON.stringify(body)),
+      (native) => native.createPool(JSON.stringify(body)),
       "poolId",
     );
   }
@@ -1137,7 +1315,7 @@ export class SandboxClient {
   /** Get current state and metadata for a sandbox pool by ID. */
   async getPool(poolId: string): Promise<SandboxPoolInfo> {
     return this.plainJson<SandboxPoolInfo>(
-      () => this.native.getPool(poolId),
+      (native) => native.getPool(poolId),
       "poolId",
       { poolId, notFoundKind: "pool" },
     );
@@ -1145,10 +1323,10 @@ export class SandboxClient {
 
   /** List all sandbox pools in the namespace. */
   async listPools(): Promise<Traced<SandboxPoolInfo[]>> {
-    const { traceId, json } = await callNative(() => this.native.listPools());
+    const { traceId, json } = await this.#owner.request((native) => native.listPools());
     const parsed = JSON.parse(json) as { pools?: Record<string, unknown>[] };
     const pools = (parsed.pools ?? []).map(
-      (p) => fromSnakeKeys(p, "poolId") as SandboxPoolInfo,
+      (p) => parseResponse<SandboxPoolInfo>(p, "poolId"),
     );
     return Object.assign(pools, { traceId });
   }
@@ -1192,7 +1370,7 @@ export class SandboxClient {
     }
 
     return this.plainJson<SandboxPoolInfo>(
-      () => this.native.updatePool(poolId, JSON.stringify(body)),
+      (native) => native.updatePool(poolId, JSON.stringify(body)),
       "poolId",
       { poolId, notFoundKind: "pool" },
     );
@@ -1200,7 +1378,7 @@ export class SandboxClient {
 
   /** Delete a sandbox pool. Fails if the pool has active containers. */
   async deletePool(poolId: string): Promise<void> {
-    await callNative(() => this.native.deletePool(poolId), {
+    await this.#owner.request((native) => native.deletePool(poolId), {
       poolId,
       notFoundKind: "pool",
     });
@@ -1220,19 +1398,29 @@ export class SandboxClient {
     const resolvedExplicitProxyUrl = explicitProxyUrlProvided
       ? (explicitProxyUrl ?? undefined)
       : (proxyUrl ?? explicitProxyUrlOverride() ?? undefined);
-    return new Sandbox({
-      sandboxId: identifier,
-      proxyUrl,
-      explicitProxyUrl: resolvedExplicitProxyUrl,
-      apiKey: this.apiKey,
-      organizationId: this.organizationId,
-      projectId: this.projectId,
-      routingHint,
-      resolveProxyInfo: async (currentIdentifier) =>
-        this.resolveRoutingInfo(currentIdentifier, requestTimeout),
-      requestTimeout,
-      nativeClient: this.native,
-    });
+    // Lazy routing must remain usable even if the issuing client closes.
+    const client = acquire(this);
+    try {
+      const options = {
+        [routingClient]: { client, owner: client.#owner },
+        sandboxId: identifier,
+        proxyUrl,
+        explicitProxyUrl: resolvedExplicitProxyUrl,
+        apiKey: this.#clientOptions.apiKey,
+        organizationId: this.#clientOptions.organizationId,
+        projectId: this.#clientOptions.projectId,
+        routingHint,
+        resolveProxyInfo: (currentIdentifier: string) =>
+          withLifecycleClient(client, (request) =>
+            request.resolveRoutingInfo(currentIdentifier, requestTimeout),
+          ),
+        requestTimeout,
+      };
+      return new Sandbox(options);
+    } catch (error) {
+      client.close();
+      throw error;
+    }
   }
 
   /**
@@ -1261,12 +1449,20 @@ export class SandboxClient {
           "pool claims inherit access settings from the pool.",
       );
     }
-    const opStart = nowMs();
     const requestTimeout =
       options?.requestTimeout ??
       options?.startupTimeout ??
       this.requestTimeoutMs / 1000;
-    const requestClient = this.withRequestTimeout(requestTimeout);
+    return this.withRequestTimeout(requestTimeout, (client) =>
+      client.createAndConnectWithin(options, requestTimeout),
+    );
+  }
+
+  private async createAndConnectWithin(
+    options: CreateAndConnectOptions | undefined,
+    requestTimeout: number,
+  ): Promise<Sandbox> {
+    const opStart = nowMs();
     const deadline = Date.now() + secondsToMillis(requestTimeout);
     logSdkTimingEvent("sandbox.create", "start", {
       request_timeout_s: requestTimeout,
@@ -1280,11 +1476,20 @@ export class SandboxClient {
       options?.poolId != null ? null : (options?.name ?? null);
     const createStart = nowMs();
     let result: Traced<CreateSandboxResponse>;
+    if (
+      options?.poolId != null &&
+      (options.networkMembership != null || options.allowIn != null || options.denyIn != null)
+    ) {
+      throw new SandboxError("Network membership and inbound rules cannot be set when claiming a pool sandbox");
+    }
+    if (options?.poolId != null && options.capabilities != null) {
+      throw new SandboxError("capabilities cannot be set when claiming from a pool");
+    }
     if (options?.poolId != null && options.autoResume != null) {
       throw new SandboxError("autoResume cannot be set when claiming from a pool");
     }
     if (options?.poolId != null) {
-      result = await requestClient.claim(options.poolId, {
+      result = await this.claim(options.poolId, {
         fileSystems: options.fileSystems,
       });
       logSdkTiming("sandbox.create", "claim_response", createStart, {
@@ -1300,8 +1505,8 @@ export class SandboxClient {
         ...options,
         wait: undefined,
       });
-      result = await requestClient.tracedJson<CreateSandboxResponse>(
-        () => requestClient.native.createSandboxAndWait(JSON.stringify(body)),
+      result = await this.tracedJson<CreateSandboxResponse>(
+        (native) => native.createSandboxAndWait(JSON.stringify(body)),
         "sandboxId",
       );
       logSdkTiming("sandbox.create", "create_response", createStart, {
@@ -1313,20 +1518,20 @@ export class SandboxClient {
     if (result.status === SandboxStatus.RUNNING) {
       const explicitProxyUrl =
         options?.proxyUrl ?? explicitProxyUrlOverride() ?? undefined;
-      const selectedProxyUrl = await this.native.selectSandboxProxyUrl(
+      const selectedProxyUrl = await this.#owner.selectSandboxProxyUrl(
         result.sandboxId,
         result.sandboxUrl ?? null,
         result.ingressEndpoint ?? null,
         explicitProxyUrl ?? null,
       );
-      const sandbox = requestClient.connect(
+      const sandbox = this.connect(
         result.sandboxId,
         selectedProxyUrl,
         result.routingHint,
         requestTimeout,
         explicitProxyUrl,
       );
-      sandbox._setOwner(requestClient);
+      sandbox._setOwner(this);
       sandbox.traceId = result.traceId;
       sandbox._setLifecycleIdentifier(result.sandboxId);
       sandbox._setName(result.name ?? requestedName);
@@ -1354,12 +1559,12 @@ export class SandboxClient {
     // queue. Poll it with whatever budget is left (a zero budget observes its
     // state once without sleeping).
     const remaining = Math.max(0, (deadline - Date.now()) / 1000);
-    const observed = await requestClient.waitForSandbox(
+    const observed = await this.waitForSandbox(
       sandboxId,
       remaining,
       options?.pollInterval ?? DEFAULT_WAIT_POLL_INTERVAL_SEC,
     );
-    const sandbox = await requestClient.settleWait(observed, {
+    const sandbox = await this.settleWait(observed, {
       budget: requestTimeout,
       proxyUrl: options?.proxyUrl,
       requestTimeout,

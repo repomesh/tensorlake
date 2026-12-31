@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::Arc;
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_tungstenite::{accept_async, accept_hdr_async};
 
@@ -144,7 +145,7 @@ async fn preserves_routing_headers_and_bidirectional_binary_data() {
         );
         ws.close(None).await.unwrap();
     });
-    let tunnel = TcpTunnel::listen(opts).await.unwrap();
+    let tunnel = TcpTunnel::listen_direct(opts).await.unwrap();
     let mut socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
     socket.write_all(b"hello").await.unwrap();
     let mut data = Vec::new();
@@ -160,7 +161,7 @@ async fn preserves_routing_headers_and_bidirectional_binary_data() {
 #[tokio::test]
 async fn close_cancels_stalled_handshake_and_releases_listener() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tunnel = TcpTunnel::listen(options(listener.local_addr().unwrap()))
+    let tunnel = TcpTunnel::listen_direct(options(listener.local_addr().unwrap()))
         .await
         .unwrap();
     let addr = tunnel.local_addr();
@@ -183,7 +184,7 @@ async fn handshake_timeout_does_not_poison_next_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut opts = options(listener.local_addr().unwrap());
     opts.connect_timeout = Duration::from_millis(100);
-    let tunnel = TcpTunnel::listen(opts).await.unwrap();
+    let tunnel = TcpTunnel::listen_direct(opts).await.unwrap();
     let mut first = TcpStream::connect(tunnel.local_addr()).await.unwrap();
     let (_stalled, _) = listener.accept().await.unwrap();
     assert_eq!(
@@ -222,7 +223,7 @@ async fn local_half_close_delivers_all_tail_bytes() {
         }
         ws.close(None).await.unwrap();
     });
-    let tunnel = TcpTunnel::listen(opts).await.unwrap();
+    let tunnel = TcpTunnel::listen_direct(opts).await.unwrap();
     let mut socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
     socket.write_all(b"go").await.unwrap();
     socket.shutdown().await.unwrap();
@@ -255,7 +256,7 @@ async fn close_cancels_backpressure_from_nonreading_local_client() {
         let data = bytes::Bytes::from(vec![42; 1024 * 1024]);
         while ws.send(Message::Binary(data.clone())).await.is_ok() {}
     });
-    let tunnel = TcpTunnel::listen(opts).await.unwrap();
+    let tunnel = TcpTunnel::listen_direct(opts).await.unwrap();
     let _socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
     ready.await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -271,7 +272,7 @@ async fn close_cancels_backpressure_from_nonreading_local_client() {
 #[tokio::test]
 async fn close_cancels_backpressure_from_nonreading_proxy() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tunnel = TcpTunnel::listen(options(listener.local_addr().unwrap()))
+    let tunnel = TcpTunnel::listen_direct(options(listener.local_addr().unwrap()))
         .await
         .unwrap();
     let mut socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
@@ -294,7 +295,7 @@ async fn close_cancels_backpressure_from_nonreading_proxy() {
 #[tokio::test]
 async fn drop_cancels_connections_and_listener() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tunnel = TcpTunnel::listen(options(listener.local_addr().unwrap()))
+    let tunnel = TcpTunnel::listen_direct(options(listener.local_addr().unwrap()))
         .await
         .unwrap();
     let done = tunnel.done.clone();
@@ -321,7 +322,7 @@ fn reset_without_close_is_only_expected_after_shutdown_starts() {
 #[tokio::test]
 async fn local_eof_without_close_reply_releases_the_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tunnel = TcpTunnel::listen(options(listener.local_addr().unwrap()))
+    let tunnel = TcpTunnel::listen_direct(options(listener.local_addr().unwrap()))
         .await
         .unwrap();
     let mut socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
@@ -351,7 +352,7 @@ async fn handshake_errors_are_reported_without_exposing_credentials() {
         "authorization",
         "Bearer sensitive-test-token".parse().unwrap(),
     );
-    let tunnel = TcpTunnel::listen(opts).await.unwrap();
+    let tunnel = TcpTunnel::listen_direct(opts).await.unwrap();
     let mut errors = tunnel.errors();
     let mut socket = TcpStream::connect(tunnel.local_addr()).await.unwrap();
     let (mut remote, _) = listener.accept().await.unwrap();
@@ -370,4 +371,113 @@ async fn handshake_errors_are_reported_without_exposing_credentials() {
     assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     assert!(!tunnel.is_closed());
     tunnel.close().await;
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // Tungstenite fixes the handshake callback's error type.
+async fn relays_one_connection_over_a_reader_and_writer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(
+            stream,
+            |request: &tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.uri(), "/api/v1/tunnels/tcp?port=22");
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                Message::Binary(data) => ws.send(Message::Binary(data)).await.unwrap(),
+                Message::Close(_) => {
+                    let _ = ws.flush().await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    // `local` plays the SSH client; the relay reads and writes the other end, as it
+    // does with stdin and stdout.
+    let (mut local, relay_end) = tokio::io::duplex(64 * 1024);
+    let (relay_read, relay_write) = tokio::io::split(relay_end);
+    let request = tunnel_request(&format!("http://{addr}"), &HeaderMap::new(), 22).unwrap();
+    let relay = tokio::spawn(relay_one(
+        request,
+        Duration::from_secs(2),
+        None,
+        Some(ProxyConfig::disabled()),
+        relay_read,
+        relay_write,
+    ));
+    local.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+    let mut banner = [0; 14];
+    tokio::time::timeout(Duration::from_secs(2), local.read_exact(&mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&banner, b"SSH-2.0-test\r\n");
+    local.shutdown().await.unwrap();
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(7), local.read_to_end(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tail.is_empty());
+    tokio::time::timeout(Duration::from_secs(7), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[test]
+fn tunnel_request_rejects_port_zero() {
+    assert!(tunnel_request("http://127.0.0.1:1", &HeaderMap::new(), 0).is_err());
+}
+
+#[tokio::test]
+async fn tcp_tunnel_relays_wss_through_http_connect_proxy() {
+    use crate::ws::tests::{spawn_mock_proxy, test_tls};
+
+    let (tls_c, tls_a) = test_tls();
+    let ws_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_l.local_addr().unwrap();
+    let ws_srv = tokio::spawn(async move {
+        echo(tls_a.accept(ws_l.accept().await.unwrap().0).await.unwrap()).await;
+    });
+    let (p_addr, rx, p_srv) =
+        spawn_mock_proxy(None, b"HTTP/1.1 200 Connection Established\r\n\r\n", true).await;
+    let mut opts = options(ws_addr);
+    opts.base_url = format!("https://{ws_addr}");
+    let proxy = ProxyConfig::from_values(None, Some(format!("http://{p_addr}")), None, "");
+    let tunnel = TcpTunnel::listen_with_connector_and_proxy(
+        opts,
+        Some(Connector::Rustls(tls_c)),
+        Some(proxy),
+    )
+    .await
+    .unwrap();
+    let mut sock = TcpStream::connect(tunnel.local_addr()).await.unwrap();
+    sock.write_all(b"proxied-wss").await.unwrap();
+    let mut got = [0u8; 11];
+    tokio::time::timeout(Duration::from_secs(3), sock.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got, b"proxied-wss");
+    assert!(
+        rx.await
+            .unwrap()
+            .starts_with(&format!("CONNECT {ws_addr} HTTP/1.1\r\n"))
+    );
+    drop(sock);
+    tunnel.close().await;
+    let (ws_res, p_res) = tokio::join!(ws_srv, p_srv);
+    ws_res.unwrap();
+    p_res.unwrap();
 }

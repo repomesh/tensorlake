@@ -9,7 +9,7 @@ import {
 import { SandboxClient } from "../src/client.js";
 import { PendingSandbox } from "../src/pending-sandbox.js";
 import { Sandbox } from "../src/sandbox.js";
-import { type GpuModel, SandboxStatus, SnapshotStatus } from "../src/models.js";
+import { type GpuModel, SandboxCapability, SandboxStatus, SnapshotStatus } from "../src/models.js";
 import { clearNativeStub, installNativeStub } from "./native-stub.js";
 
 /** Build the native error a non-2xx HTTP response now surfaces from Rust. */
@@ -38,6 +38,102 @@ describe("SandboxClient", () => {
       expect(client).toBeInstanceOf(SandboxClient);
       client.close();
     });
+  });
+
+  it("maps unrecognized capability names from native responses", async () => {
+    const capabilities = ["nested-virt", "future-cap"];
+    const response = (extra: object) => ({
+      traceId: "t",
+      json: JSON.stringify({ ...extra, capabilities }),
+    });
+    installNativeStub({
+      client: {
+        createSandbox: vi.fn(async () => response({ sandbox_id: "sbx", status: "running" })),
+        getSandbox: vi.fn(async () => response({ id: "sbx", status: "running" })),
+        getPool: vi.fn(async () => response({ id: "pool" })),
+        getSnapshot: vi.fn(async () => response({ id: "snap", status: "completed" })),
+        listSandboxes: vi.fn(async () => response({
+          sandboxes: [{ id: "sbx", status: "running", capabilities }],
+        })),
+        listPools: vi.fn(async () => response({ pools: [{ id: "pool", capabilities }] })),
+      },
+    });
+    const client = SandboxClient.forLocalhost();
+    try {
+      const expected = [SandboxCapability.NESTED_VIRT, SandboxCapability.UNKNOWN];
+      expect((await client.create()).capabilities).toEqual(expected);
+      expect((await client.get("sbx")).capabilities).toEqual(expected);
+      expect((await client.list())[0].capabilities).toEqual(expected);
+      expect((await client.getPool("pool")).capabilities).toEqual(expected);
+      expect((await client.listPools())[0].capabilities).toEqual(expected);
+      expect((await client.getSnapshot("snap")).capabilities).toEqual(expected);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("keeps client credentials out of network payloads and decodes members", async () => {
+    const network = { id: "build-net", cidr: "10.42.0.0/24", created_at_ms: 123 };
+    const response = (data: object) => ({ traceId: "net", json: JSON.stringify(data) });
+    const stub = installNativeStub({
+      client: {
+        createNetwork: vi.fn(async () => response(network)),
+        listNetworks: vi.fn(async () => response({ networks: [network] })),
+        getNetwork: vi.fn(async () => response({
+          ...network,
+          members_list: [{ sandbox_id: "sbx-1", address: "10.42.0.10" }],
+        })),
+      },
+    });
+    const options = { apiKey: "k" };
+    const created = await Sandbox.createNetwork({ id: network.id, ...options });
+    expect(JSON.parse(stub.client.createNetwork.mock.calls[0][0])).toEqual({ id: network.id });
+    expect(created.createdAtMs).toBe(123);
+    const list = await Sandbox.listNetworks(options);
+    expect(list.traceId).toBe("net");
+    expect(list[0].id).toBe(created.id);
+    const details = await Sandbox.getNetwork(created.id, options);
+    expect(details.membersList[0]).toEqual({ sandboxId: "sbx-1", address: "10.42.0.10" });
+    await Sandbox.deleteNetwork(created.id, options);
+    expect(stub.client.deleteNetwork).toHaveBeenCalledWith("build-net");
+  });
+
+  it("keeps firewall rules separate from membership and virtual IPs", async () => {
+    const membership = { network: "build-net", address: "10.42.0.10" };
+    const stub = installNativeStub({
+      client: {
+        createSandbox: vi.fn(async () => ({
+          traceId: "create",
+          json: JSON.stringify({ sandbox_id: "sbx-1", status: "running" }),
+        })),
+        updateSandbox: vi.fn(async () => ({
+          traceId: "update",
+          json: JSON.stringify({
+            id: "sbx-1",
+            network: { ...membership, cidr: "10.42.0.0/24" },
+            virtual_ip: "100.64.0.19",
+            network_policy: { deny_in: ["10.42.0.1"] },
+          }),
+        })),
+      },
+    });
+    const client = SandboxClient.forLocalhost();
+    try {
+      await client.create({ networkMembership: membership, allowIn: ["100.64.0.18"] });
+      expect(JSON.parse(stub.client.createSandbox.mock.calls[0][0])).toMatchObject({
+        network_membership: membership,
+        network: { allow_in: ["100.64.0.18"] },
+      });
+      const info = await client.update("sbx-1", { network: { denyIn: ["10.42.0.1"] } });
+      expect(JSON.parse(stub.client.updateSandbox.mock.calls[0][1])).toEqual({
+        network: { deny_in: ["10.42.0.1"] },
+      });
+      expect(info.networkMembership?.address).toBe(membership.address);
+      expect(info.virtualIp).toBe("100.64.0.19");
+      expect(info.networkPolicy?.denyIn).toEqual(["10.42.0.1"]);
+    } finally {
+      client.close();
+    }
   });
 
   describe("create", () => {
@@ -1275,22 +1371,27 @@ describe("SandboxClient", () => {
   });
 
   describe("copy", () => {
-    it("live-copies a sandbox and maps partial failures", async () => {
+    it("live-copies a sandbox and maps capabilities and partial failures", async () => {
       const copySandbox = vi.fn(async (sandboxId: string, times: number) => {
         expect(sandboxId).toBe("sbx-1");
-        expect(times).toBe(2);
+        expect(times).toBe(3);
         return {
           traceId: "trace-copy",
           json: JSON.stringify({
             source_sandbox_id: "sbx-1",
             sandboxes: [
-              { sandbox_id: "copy-1", status: "running" },
+              {
+                sandbox_id: "copy-1",
+                status: "running",
+                capabilities: ["nested-virt", "future-cap"],
+              },
               {
                 sandbox_id: "copy-2",
                 status: "failed",
                 reason: "ConfigurationError",
                 error_details: "Cannot mount /tools: conflicting registration",
               },
+              { sandbox_id: "copy-3", status: "running", capabilities: [] },
             ],
           }),
         };
@@ -1301,19 +1402,25 @@ describe("SandboxClient", () => {
 
       const client = SandboxClient.forLocalhost();
       const response = await client.copy("sbx-1", {
-        times: 2,
+        times: 3,
         requestTimeout: 12,
       });
 
       expect(response.sourceSandboxId).toBe("sbx-1");
       expect(response.sandboxes[0].sandboxId).toBe("copy-1");
       expect(response.sandboxes[0].status).toBe("running");
+      expect(response.sandboxes[0].capabilities).toEqual([
+        SandboxCapability.NESTED_VIRT,
+        SandboxCapability.UNKNOWN,
+      ]);
       expect(response.sandboxes[1].sandboxId).toBe("copy-2");
       expect(response.sandboxes[1].status).toBe("failed");
       expect(response.sandboxes[1].reason).toBe("ConfigurationError");
       expect(response.sandboxes[1].errorDetails).toBe(
         "Cannot mount /tools: conflicting registration",
       );
+      expect(response.sandboxes[1].capabilities).toBeUndefined();
+      expect(response.sandboxes[2].capabilities).toEqual([]);
       expect(response.traceId).toBeDefined();
       client.close();
     });
@@ -2468,6 +2575,7 @@ describe("SandboxClient", () => {
             const body = JSON.parse(json);
             expect(body.image).toBe("node:20");
             expect(body.max_containers).toBe(5);
+            expect(body).not.toHaveProperty("capabilities");
             expect(body.resources.disk_mb).toBe(25 * 1024);
             expect(body.resources.ephemeral_disk_mb).toBeUndefined();
             expect(body.network).toEqual({
